@@ -332,16 +332,23 @@ class AnomalyRulesDialog(tk.Toplevel):
 
 
 def _load_github_icon(height: int = 34) -> Optional[tk.PhotoImage]:
-    """Load the bundled GitHub SVG icon tinted for dark graphite surfaces."""
+    """Load the bundled GitHub icon (SVG on Tk 9.0+, PNG fallback on Tk 8.6)."""
     svg_path = _resource_path(os.path.join("assets", "github-icon.svg"))
-    if not os.path.exists(svg_path):
-        return None
-    try:
-        with open(svg_path, "r", encoding="utf-8") as f:
-            svg_data = f.read().replace("#161614", COLORS["text"])
-        return tk.PhotoImage(data=svg_data, format=f"svg -scaletoheight {height}")
-    except Exception:
-        return None
+    if os.path.exists(svg_path):
+        try:
+            with open(svg_path, "r", encoding="utf-8") as f:
+                svg_data = f.read().replace("#161614", COLORS["text"])
+            return tk.PhotoImage(data=svg_data, format=f"svg -scaletoheight {height}")
+        except Exception:
+            pass
+
+    png_path = _resource_path(os.path.join("assets", "github-icon.png"))
+    if os.path.exists(png_path):
+        try:
+            return tk.PhotoImage(file=png_path)
+        except Exception:
+            pass
+    return None
 
 
 class SettingsDialog(tk.Toplevel):

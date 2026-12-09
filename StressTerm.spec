@@ -5,7 +5,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets/stressterm.ico', 'assets'), ('assets/github-icon.svg', 'assets')],
+    datas=[('assets/stressterm.ico', 'assets'), ('assets/github-icon.svg', 'assets'), ('assets/github-icon.png', 'assets')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
