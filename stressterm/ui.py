@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass, field
 import json
 import os
 import queue
@@ -13,6 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 import webbrowser
 
+from stressterm import __version__
 from stressterm.engine import (
     AnomalyDetector,
     AnomalyRule,
@@ -25,6 +27,18 @@ from stressterm.engine import (
     now_timestamp,
     parse_progress,
     strip_ansi,
+)
+from stressterm.serial_utils import (
+    COMMON_BAUDRATES,
+    CommandScheduler,
+    ScheduledCommand,
+    SerialConfig,
+    SerialRunner,
+    SerialTransport,
+    encode_serial_payload,
+    extract_port_device,
+    format_hex_bytes,
+    list_serial_ports,
 )
 
 
@@ -51,9 +65,28 @@ COLORS = {
     "amber": "#f0b429",
     "amber_bg": "#2e2412",
     "select_bg": "#3a3f4b",
-    "flash_bg": "#3d2820",
+    "flash_bg": "#523224",
     "input_bg": "#111214",
+    "placeholder": "#595e66",
+    "tx": "#5cc8ff",
 }
+
+_BUTTON_PALETTES = {
+    "primary": (COLORS["accent"], "#ffffff", COLORS["accent_hover"], COLORS["accent_dark"], COLORS["accent"]),
+    "secondary": (COLORS["surface_alt"], COLORS["text"], COLORS["surface_hover"], COLORS["surface"], COLORS["border"]),
+    "ghost": (COLORS["surface"], COLORS["text_secondary"], COLORS["surface_alt"], COLORS["bg"], COLORS["border"]),
+    "warning": (COLORS["amber_bg"], COLORS["amber"], "#3d3017", COLORS["amber_bg"], "#5c461c"),
+    "danger": (COLORS["red_bg"], COLORS["red"], "#472125", COLORS["red_bg"], "#612c32"),
+    "success": (COLORS["green_bg"], COLORS["green"], "#1e3a2d", COLORS["green_bg"], "#295440"),
+}
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 def _app_base_dir() -> str:
     if getattr(sys, "frozen", False):
@@ -90,8 +123,9 @@ def _make_input(
     width: Optional[int] = None,
     fg: Optional[str] = None,
     bg: Optional[str] = None,
+    placeholder: str = "",
 ) -> tuple[tk.Frame, tk.Entry]:
-    """Create a padded 1px-bordered input with focus ring highlight."""
+    """Create a padded 1px-bordered input with focus ring highlight and optional overlay placeholder."""
     field_bg = bg or COLORS["input_bg"]
     wrap = tk.Frame(
         parent,
@@ -115,8 +149,46 @@ def _make_input(
         kwargs["width"] = width
     entry = tk.Entry(wrap, **kwargs)
     entry.pack(fill="both", expand=True, padx=7, pady=4)
-    entry.bind("<FocusIn>", lambda _e: wrap.configure(highlightbackground=COLORS["accent"]))
-    entry.bind("<FocusOut>", lambda _e: wrap.configure(highlightbackground=COLORS["border"]))
+
+    ph_label: Optional[tk.Label] = None
+    if placeholder:
+        ph_label = tk.Label(
+            wrap,
+            text=placeholder,
+            bg=field_bg,
+            fg=COLORS["placeholder"],
+            font=font,
+            anchor="w",
+            cursor="xterm",
+        )
+        ph_label.bind("<Button-1>", lambda _e: entry.focus_set())
+
+    def _sync_placeholder(*_args) -> None:
+        if ph_label is None:
+            return
+        try:
+            focused = entry.focus_get() is entry
+        except Exception:
+            focused = False
+        if not textvariable.get() and not focused:
+            ph_label.place(x=7, y=2, relheight=0.84)
+        else:
+            ph_label.place_forget()
+
+    def _on_focus_in(_e) -> None:
+        wrap.configure(highlightbackground=COLORS["accent"])
+        _sync_placeholder()
+
+    def _on_focus_out(_e) -> None:
+        wrap.configure(highlightbackground=COLORS["border"])
+        _sync_placeholder()
+
+    entry.bind("<FocusIn>", _on_focus_in)
+    entry.bind("<FocusOut>", _on_focus_out)
+    if ph_label is not None:
+        textvariable.trace_add("write", _sync_placeholder)
+        _sync_placeholder()
+
     return wrap, entry
 
 
@@ -131,14 +203,7 @@ def _make_button(
     state: str = "normal",
 ) -> tk.Button:
     """Create a crisp flat developer-tool button with hover/press micro-interaction."""
-    palettes = {
-        "primary": (COLORS["accent"], "#ffffff", COLORS["accent_hover"], COLORS["accent_dark"], COLORS["accent"]),
-        "secondary": (COLORS["surface_alt"], COLORS["text"], COLORS["surface_hover"], COLORS["surface"], COLORS["border"]),
-        "ghost": (COLORS["surface"], COLORS["text_secondary"], COLORS["surface_alt"], COLORS["bg"], COLORS["border"]),
-        "warning": (COLORS["amber_bg"], COLORS["amber"], "#3d3017", COLORS["amber_bg"], "#5c461c"),
-        "danger": (COLORS["red_bg"], COLORS["red"], "#472125", COLORS["red_bg"], "#612c32"),
-    }
-    bg, fg, hover_bg, press_bg, border_c = palettes.get(variant, palettes["secondary"])
+    bg, fg, hover_bg, press_bg, border_c = _BUTTON_PALETTES.get(variant, _BUTTON_PALETTES["secondary"])
 
     btn = tk.Button(
         parent,
@@ -159,19 +224,35 @@ def _make_button(
         state=state,
         cursor="hand2" if state == "normal" else "arrow",
     )
-    btn._st_colors = (bg, hover_bg, press_bg, border_c)  # type: ignore[attr-defined]
+    btn._st_colors = [bg, hover_bg, press_bg, border_c]  # type: ignore[attr-defined]
 
     def _on_enter(_e) -> None:
         if str(btn["state"]) == "normal":
-            btn.configure(bg=hover_bg)
+            btn.configure(bg=btn._st_colors[1])  # type: ignore[attr-defined]
 
     def _on_leave(_e) -> None:
         if str(btn["state"]) == "normal":
-            btn.configure(bg=bg)
+            btn.configure(bg=btn._st_colors[0])  # type: ignore[attr-defined]
 
     btn.bind("<Enter>", _on_enter)
     btn.bind("<Leave>", _on_leave)
     return btn
+
+
+def _set_button_variant(btn: tk.Button, variant: str, text: Optional[str] = None) -> None:
+    bg, fg, hover_bg, press_bg, border_c = _BUTTON_PALETTES.get(variant, _BUTTON_PALETTES["secondary"])
+    btn._st_colors = [bg, hover_bg, press_bg, border_c]  # type: ignore[attr-defined]
+    kwargs: dict = {
+        "fg": fg,
+        "activebackground": press_bg,
+        "activeforeground": fg,
+        "highlightbackground": border_c,
+    }
+    if str(btn["state"]) == "normal":
+        kwargs["bg"] = bg
+    if text is not None:
+        kwargs["text"] = text
+    btn.configure(**kwargs)
 
 
 def _set_button_state(btn: tk.Button, state: str, text: Optional[str] = None) -> None:
@@ -188,9 +269,10 @@ def _set_button_state(btn: tk.Button, state: str, text: Optional[str] = None) ->
 class AnomalyRulesDialog(tk.Toplevel):
     """Modal dialog for managing anomaly detection rules."""
 
-    def __init__(self, parent: tk.Misc, rules: list[AnomalyRule], on_save) -> None:
+    def __init__(self, parent: tk.Misc, rules: list[AnomalyRule], on_save, mode_label: str = "") -> None:
         super().__init__(parent)
-        self.title("异常自动捕获规则设置")
+        suffix = f" · {mode_label}" if mode_label else ""
+        self.title(f"异常自动捕获规则设置{suffix}")
         self.geometry("700x460")
         self.configure(bg=COLORS["ground"])
         self.transient(parent)
@@ -364,7 +446,7 @@ class SettingsDialog(tk.Toplevel):
         on_save: Callable[[bool, int, str], None],
     ) -> None:
         super().__init__(parent)
-        self.title("设置 · StressTerm")
+        self.title(f"设置 · StressTerm V{__version__}")
         self.geometry("620x440")
         self.resizable(False, False)
         self.configure(bg=COLORS["ground"])
@@ -471,7 +553,7 @@ class SettingsDialog(tk.Toplevel):
         title_line = tk.Frame(info_col, bg=COLORS["surface"])
         title_line.pack(fill="x")
         tk.Label(title_line, text="sekior11", bg=COLORS["surface"], fg=COLORS["text"], font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
-        tk.Label(title_line, text="·  GitHub", bg=COLORS["surface"], fg=COLORS["text_muted"], font=ui_font).pack(side="left", padx=(6, 0))
+        tk.Label(title_line, text=f"·  StressTerm V{__version__}  ·  GitHub", bg=COLORS["surface"], fg=COLORS["text_muted"], font=ui_font).pack(side="left", padx=(6, 0))
 
         self.link_lbl = tk.Label(
             info_col,
@@ -537,6 +619,34 @@ class SettingsDialog(tk.Toplevel):
         self.destroy()
 
 
+@dataclass
+class ModeWorkspace:
+    """Isolated runtime state and widget references for one terminal mode ('script' or 'serial')."""
+
+    mode: str
+    anomaly_detector: AnomalyDetector
+    filter_config: FilterConfig
+    watch_rules: list[WatchRule] = field(default_factory=list)
+    log_entries: list[LogEntry] = field(default_factory=list)
+    anomaly_entries: list[LogEntry] = field(default_factory=list)
+    line_to_text_row: dict[int, int] = field(default_factory=dict)
+    anomaly_line_map: dict[int, int] = field(default_factory=dict)
+    next_line_no: int = 1
+    visible_count: int = 0
+    current_run_pct: float = 0.0
+    overall_pct: float = 0.0
+    progress_detail: str = ""
+    autoscroll: bool = True
+    pending_scroll_end: bool = False
+
+    term_frame: Optional[tk.Frame] = None
+    term_text: Optional[tk.Text] = None
+    anom_frame: Optional[tk.Frame] = None
+    anom_text: Optional[tk.Text] = None
+    watch_frame: Optional[tk.Frame] = None
+    watch_tree: Optional[ttk.Treeview] = None
+
+
 class StressTerminalApp:
     """Main desktop stress-testing terminal application."""
 
@@ -551,11 +661,14 @@ class StressTerminalApp:
         config_path: Optional[str] = DEFAULT_CONFIG_FILE,
         session_path: Optional[str] = DEFAULT_SESSION_FILE,
         session_dir: str = DEFAULT_SESSION_DIR,
+        initial_mode: str = "",
+        initial_port: str = "",
+        serial_transport_factory: Optional[Callable[[], SerialTransport]] = None,
     ) -> None:
         self.root = root
         self.config_path = config_path
         self.session_path = session_path
-        self.root.title("StressTerm · 自动化脚本压测终端")
+        self.root.title(f"StressTerm V{__version__} · 自动化脚本与串口压测终端")
         self.root.geometry("1420x860")
         self.root.minsize(1040, 640)
         self.root.configure(bg=COLORS["ground"])
@@ -575,28 +688,52 @@ class StressTerminalApp:
 
         # Core state
         self.event_queue: queue.Queue[dict] = queue.Queue()
-        self.runner = ProcessRunner(on_event=self.event_queue.put, session_dir=session_dir)
-        self.anomaly_detector = AnomalyDetector()
-        self.watch_rules: list[WatchRule] = []
-        self.filter_config = FilterConfig()
+        self.active_mode: str = "script"  # "script" or "serial"
+        self._workspaces: dict[str, ModeWorkspace] = {
+            "script": ModeWorkspace(
+                mode="script",
+                anomaly_detector=AnomalyDetector(),
+                filter_config=FilterConfig(),
+                progress_detail="等待启动脚本",
+            ),
+            "serial": ModeWorkspace(
+                mode="serial",
+                anomaly_detector=AnomalyDetector(),
+                filter_config=FilterConfig(),
+                progress_detail="等待打开串口",
+            ),
+        }
+        self._suppress_filter_trace = False
 
-        self.log_entries: list[LogEntry] = []
-        self.anomaly_entries: list[LogEntry] = []
-        self.line_to_text_row: dict[int, int] = {}
-        self.anomaly_line_map: dict[int, int] = {}
-        self.next_line_no = 1
-        self.visible_count = 0
+        self.runner = ProcessRunner(
+            on_event=lambda ev: self._enqueue_mode_event("script", ev),
+            session_dir=session_dir,
+        )
+        self.serial_runner = SerialRunner(
+            on_event=lambda ev: self._enqueue_mode_event("serial", ev),
+            transport_factory=serial_transport_factory,
+        )
+        self.command_scheduler = CommandScheduler(
+            send_callback=self._scheduler_send_payload,
+            on_event=lambda ev: self._enqueue_mode_event("serial", ev),
+            encoding_getter=lambda: self.serial_enc_var.get().lower(),
+        )
+        self.scheduled_commands: list[ScheduledCommand] = []
 
-        # Timing & progress state
+        # Script & Serial timing state
         self.run_start_monotonic: Optional[float] = None
         self.base_elapsed: float = 0.0
         self.last_elapsed: float = 0.0
         self.repeat_count: int = 1
         self.current_run_idx: int = 1
-        self.current_run_pct: float = 0.0
-        self.overall_pct: float = 0.0
-        self.progress_detail: str = "等待启动脚本"
         self.run_status: str = "idle"  # idle, running, paused, done, error, stopped
+        self.serial_connected_since: Optional[float] = None
+        self.serial_last_elapsed: float = 0.0
+        self._active_sched_source: str = ""  # "", "single", "multi"
+        self._sched_target_total: int = 0
+        self._sched_drawer_visible: bool = False
+        self.serial_tx_history: list[str] = []
+        self._tx_hist_idx: int = -1
         self._paused_runner_snapshot: Optional[dict] = None
         self._session_restored: bool = False
         self._drain_after_id: Optional[str] = None
@@ -604,6 +741,8 @@ class StressTerminalApp:
         self._restore_after_id: Optional[str] = None
         self._filter_after_id: Optional[str] = None
         self._pulse_phase: int = 0
+        self._last_clock_state: Optional[tuple] = None
+        self._last_prog_bar_state: Optional[tuple] = None
         self.cmd_history: list[str] = []
         self.auto_pause_on_exit: bool = True
         self.max_log_entries: int = self.MAX_LOG_ENTRIES
@@ -615,20 +754,141 @@ class StressTerminalApp:
 
         # Load config if present, else add starter watches
         self._load_config_silent()
+        self._refresh_serial_ports(keep_current=True)
         if initial_cmd:
             self.cmd_var.set(initial_cmd)
         if initial_cwd:
             self.cwd_var.set(initial_cwd)
+        if initial_port:
+            self.serial_port_var.set(initial_port)
+        if initial_mode in ("script", "serial"):
+            self._switch_mode(initial_mode)
+        else:
+            self._switch_mode(self.active_mode)
 
         # Start UI event loops
         self._drain_after_id = self.root.after(40, self._drain_events)
         self._clock_after_id = self.root.after(100, self._tick_status_clock)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        if autorun and self.cmd_var.get().strip():
+        if autorun and self.active_mode == "script" and self.cmd_var.get().strip():
             self.root.after(200, self.start_run)
         elif self.session_path:
             self._restore_after_id = self.root.after(120, self._restore_session_on_startup)
+
+    # ------------------------------------------------------------------ #
+    # Per-Mode Workspace Accessors (Isolates Script vs Serial State)
+    # ------------------------------------------------------------------ #
+    def _ws(self, mode: Optional[str] = None) -> ModeWorkspace:
+        return self._workspaces[mode or self.active_mode]
+
+    def _enqueue_mode_event(self, mode: str, ev: dict) -> None:
+        tagged = dict(ev)
+        tagged.setdefault("mode", mode)
+        self.event_queue.put(tagged)
+
+    @property
+    def anomaly_detector(self) -> AnomalyDetector:
+        return self._ws().anomaly_detector
+
+    @property
+    def watch_rules(self) -> list[WatchRule]:
+        return self._ws().watch_rules
+
+    @watch_rules.setter
+    def watch_rules(self, value: list[WatchRule]) -> None:
+        self._ws().watch_rules = value
+
+    @property
+    def filter_config(self) -> FilterConfig:
+        return self._ws().filter_config
+
+    @property
+    def log_entries(self) -> list[LogEntry]:
+        return self._ws().log_entries
+
+    @log_entries.setter
+    def log_entries(self, value: list[LogEntry]) -> None:
+        self._ws().log_entries = value
+
+    @property
+    def anomaly_entries(self) -> list[LogEntry]:
+        return self._ws().anomaly_entries
+
+    @anomaly_entries.setter
+    def anomaly_entries(self, value: list[LogEntry]) -> None:
+        self._ws().anomaly_entries = value
+
+    @property
+    def line_to_text_row(self) -> dict[int, int]:
+        return self._ws().line_to_text_row
+
+    @property
+    def anomaly_line_map(self) -> dict[int, int]:
+        return self._ws().anomaly_line_map
+
+    @property
+    def next_line_no(self) -> int:
+        return self._ws().next_line_no
+
+    @next_line_no.setter
+    def next_line_no(self, value: int) -> None:
+        self._ws().next_line_no = value
+
+    @property
+    def visible_count(self) -> int:
+        return self._ws().visible_count
+
+    @visible_count.setter
+    def visible_count(self, value: int) -> None:
+        self._ws().visible_count = value
+
+    @property
+    def current_run_pct(self) -> float:
+        return self._ws().current_run_pct
+
+    @current_run_pct.setter
+    def current_run_pct(self, value: float) -> None:
+        self._ws().current_run_pct = value
+
+    @property
+    def overall_pct(self) -> float:
+        return self._ws().overall_pct
+
+    @overall_pct.setter
+    def overall_pct(self, value: float) -> None:
+        self._ws().overall_pct = value
+
+    @property
+    def progress_detail(self) -> str:
+        return self._ws().progress_detail
+
+    @progress_detail.setter
+    def progress_detail(self, value: str) -> None:
+        self._ws().progress_detail = value
+
+    @property
+    def serial_status_detail(self) -> str:
+        return self._workspaces["serial"].progress_detail
+
+    @serial_status_detail.setter
+    def serial_status_detail(self, value: str) -> None:
+        self._workspaces["serial"].progress_detail = value
+
+    @property
+    def term_text(self) -> tk.Text:
+        assert self._ws().term_text is not None
+        return self._ws().term_text
+
+    @property
+    def anom_text(self) -> tk.Text:
+        assert self._ws().anom_text is not None
+        return self._ws().anom_text
+
+    @property
+    def watch_tree(self) -> ttk.Treeview:
+        assert self._ws().watch_tree is not None
+        return self._ws().watch_tree
 
     def _pick_mono_font(self) -> str:
         try:
@@ -710,9 +970,22 @@ class StressTerminalApp:
             "Dark.Vertical.TScrollbar",
             background=[("active", COLORS["border_strong"])],
         )
+        style.configure(
+            "Dark.Horizontal.TScrollbar",
+            background=COLORS["surface_alt"],
+            troughcolor=COLORS["bg"],
+            bordercolor=COLORS["bg"],
+            arrowcolor=COLORS["text_muted"],
+            relief="flat",
+            width=10,
+        )
+        style.map(
+            "Dark.Horizontal.TScrollbar",
+            background=[("active", COLORS["border_strong"])],
+        )
 
     def _build_ui(self) -> None:
-        # 1. Unified Command & Execution Header Card (equal 10px side margins)
+        # 1. Unified Command & Serial Header Card (equal 10px side margins)
         header_card = tk.Frame(
             self.root,
             bg=COLORS["surface"],
@@ -721,9 +994,71 @@ class StressTerminalApp:
         )
         header_card.pack(fill="x", padx=10, pady=(10, 8))
 
-        # Row 1: Command + Repeat + Primary Controls
-        row1 = tk.Frame(header_card, bg=COLORS["surface"])
-        row1.pack(fill="x", padx=12, pady=(10, 6))
+        # Top Mode Bar (Switch between Script Stress-Test and Serial Terminal + Global Actions)
+        mode_bar = tk.Frame(header_card, bg=COLORS["surface_alt"])
+        mode_bar.pack(fill="x")
+
+        self.mode_var = tk.StringVar(value="script")
+        self._mode_buttons: dict[str, tk.Radiobutton] = {}
+        mode_seg = tk.Frame(mode_bar, bg=COLORS["bg"], highlightbackground=COLORS["border"], highlightthickness=1)
+        mode_seg.pack(side="left", padx=(12, 10), pady=6)
+
+        for label, val in [("脚本压测 CMD", "script"), ("串口终端 SERIAL", "serial")]:
+            rb = tk.Radiobutton(
+                mode_seg,
+                text=label,
+                variable=self.mode_var,
+                value=val,
+                command=lambda v=val: self._switch_mode(v),
+                bg=COLORS["bg"],
+                fg=COLORS["text_muted"],
+                selectcolor=COLORS["accent"],
+                activebackground=COLORS["surface_alt"],
+                activeforeground=COLORS["text"],
+                indicatoron=False,
+                relief="flat",
+                bd=0,
+                padx=12,
+                pady=3,
+                font=self.ui_bold,
+                cursor="hand2",
+            )
+            rb.pack(side="left")
+            self._mode_buttons[val] = rb
+
+        tk.Label(
+            mode_bar,
+            text=f"V{__version__}",
+            bg=COLORS["surface"],
+            fg=COLORS["text_muted"],
+            font=self.micro_font,
+            padx=6,
+            pady=2,
+        ).pack(side="left", padx=(0, 8))
+
+        self.bg_mode_badge_lbl = tk.Label(
+            mode_bar,
+            text="",
+            bg=COLORS["surface_alt"],
+            fg=COLORS["green"],
+            font=self.ui_font,
+        )
+        self.bg_mode_badge_lbl.pack(side="left", padx=4)
+
+        _make_button(mode_bar, "设置", self._open_settings, font=self.ui_font, variant="secondary", padx=10, pady=2).pack(side="right", padx=(6, 12), pady=5)
+        _make_button(mode_bar, "导出报告", self._export_report, font=self.ui_font, variant="ghost", padx=10, pady=2).pack(side="right", padx=(6, 0), pady=5)
+        _make_button(mode_bar, "保存配置", self._save_config_dialog, font=self.ui_font, variant="ghost", padx=10, pady=2).pack(side="right", pady=5)
+
+        tk.Frame(header_card, height=1, bg=COLORS["border"]).pack(fill="x")
+
+        self.header_body = tk.Frame(header_card, bg=COLORS["surface"])
+        self.header_body.pack(fill="x")
+
+        # --- Header Mode A: Script Stress-Testing ---
+        self.script_header_frame = tk.Frame(self.header_body, bg=COLORS["surface"])
+
+        row1 = tk.Frame(self.script_header_frame, bg=COLORS["surface"])
+        row1.pack(fill="x", padx=12, pady=(8, 6))
 
         tk.Label(
             row1,
@@ -751,7 +1086,7 @@ class StressTerminalApp:
         self.repeat_var = tk.StringVar(value="1")
         spin_wrap = tk.Frame(row1, bg=COLORS["input_bg"], highlightbackground=COLORS["border"], highlightthickness=1)
         spin_wrap.pack(side="left", padx=(0, 12))
-        tk.Spinbox(
+        rep_spin = tk.Spinbox(
             spin_wrap,
             from_=1,
             to=99999,
@@ -764,7 +1099,10 @@ class StressTerminalApp:
             relief="flat",
             bd=0,
             font=self.mono_small,
-        ).pack(padx=4, pady=3)
+        )
+        rep_spin.pack(padx=4, pady=3)
+        rep_spin.bind("<FocusIn>", lambda _e: spin_wrap.configure(highlightbackground=COLORS["accent"]))
+        rep_spin.bind("<FocusOut>", lambda _e: spin_wrap.configure(highlightbackground=COLORS["border"]))
 
         self.btn_run = _make_button(
             row1,
@@ -801,11 +1139,9 @@ class StressTerminalApp:
         )
         self.btn_stop.pack(side="left")
 
-        # Subtle 1px inner divider
-        tk.Frame(header_card, height=1, bg=COLORS["border"]).pack(fill="x", padx=12)
+        tk.Frame(self.script_header_frame, height=1, bg=COLORS["border"]).pack(fill="x", padx=12)
 
-        # Row 2: Working Directory + Export/Save
-        row2 = tk.Frame(header_card, bg=COLORS["surface"])
+        row2 = tk.Frame(self.script_header_frame, bg=COLORS["surface"])
         row2.pack(fill="x", padx=12, pady=(6, 9))
 
         tk.Label(
@@ -822,10 +1158,219 @@ class StressTerminalApp:
         cwd_wrap, _ = _make_input(row2, self.cwd_var, font=self.mono_small)
         cwd_wrap.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
-        _make_button(row2, "选择目录", self._browse_cwd, font=self.ui_font, variant="secondary", padx=10, pady=3).pack(side="left", padx=(0, 12))
-        _make_button(row2, "设置", self._open_settings, font=self.ui_font, variant="secondary", padx=10, pady=3).pack(side="right", padx=(6, 0))
-        _make_button(row2, "导出报告", self._export_report, font=self.ui_font, variant="ghost", padx=10, pady=3).pack(side="right", padx=(6, 0))
-        _make_button(row2, "保存配置", self._save_config_dialog, font=self.ui_font, variant="ghost", padx=10, pady=3).pack(side="right")
+        _make_button(row2, "选择目录", self._browse_cwd, font=self.ui_font, variant="secondary", padx=10, pady=3).pack(side="left")
+
+        # --- Header Mode B: Serial Port Terminal ---
+        self.serial_header_frame = tk.Frame(self.header_body, bg=COLORS["surface"])
+
+        s_row1 = tk.Frame(self.serial_header_frame, bg=COLORS["surface"])
+        s_row1.pack(fill="x", padx=12, pady=(8, 6))
+
+        tk.Label(
+            s_row1,
+            text="PORT",
+            bg=COLORS["accent_bg"],
+            fg=COLORS["accent"],
+            font=self.micro_font,
+            padx=6,
+            pady=2,
+        ).pack(side="left", padx=(0, 8))
+
+        self.serial_port_var = tk.StringVar()
+        self.serial_port_combo = ttk.Combobox(
+            s_row1,
+            textvariable=self.serial_port_var,
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=36,
+        )
+        self.serial_port_combo.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        _make_button(
+            s_row1,
+            "刷新串口",
+            lambda: self._refresh_serial_ports(keep_current=True),
+            font=self.ui_font,
+            variant="secondary",
+            padx=9,
+            pady=3,
+        ).pack(side="left", padx=(0, 12))
+
+        tk.Label(s_row1, text="波特率", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 6))
+        self.serial_baud_var = tk.StringVar(value="115200")
+        self.serial_baud_combo = ttk.Combobox(
+            s_row1,
+            textvariable=self.serial_baud_var,
+            values=COMMON_BAUDRATES,
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=10,
+        )
+        self.serial_baud_combo.pack(side="left", padx=(0, 12))
+
+        self.btn_serial_connect = _make_button(
+            s_row1,
+            "▶ 打开串口 (F5)",
+            self.toggle_serial_connection,
+            font=self.ui_bold,
+            variant="primary",
+            padx=14,
+            pady=5,
+        )
+        self.btn_serial_connect.pack(side="left", padx=(0, 6))
+
+        self.btn_serial_pause = _make_button(
+            s_row1,
+            "⏸ 暂停显示",
+            self._toggle_serial_display_pause,
+            font=self.ui_bold,
+            variant="warning",
+            padx=12,
+            pady=5,
+            state="disabled",
+        )
+        self.btn_serial_pause.pack(side="left")
+
+        tk.Frame(self.serial_header_frame, height=1, bg=COLORS["border"]).pack(fill="x", padx=12)
+
+        s_row2 = tk.Frame(self.serial_header_frame, bg=COLORS["surface"])
+        s_row2.pack(fill="x", padx=12, pady=(6, 9))
+
+        tk.Label(
+            s_row2,
+            text="PARAM",
+            bg=COLORS["surface_alt"],
+            fg=COLORS["text_secondary"],
+            font=self.micro_font,
+            padx=6,
+            pady=2,
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Label(s_row2, text="数据位", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.serial_bytesize_var = tk.StringVar(value="8")
+        ttk.Combobox(
+            s_row2,
+            textvariable=self.serial_bytesize_var,
+            values=["8", "7", "6", "5"],
+            state="readonly",
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=3,
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Label(s_row2, text="校验", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.serial_parity_var = tk.StringVar(value="None")
+        ttk.Combobox(
+            s_row2,
+            textvariable=self.serial_parity_var,
+            values=["None", "Odd", "Even", "Mark", "Space"],
+            state="readonly",
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=6,
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Label(s_row2, text="停止位", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.serial_stopbits_var = tk.StringVar(value="1")
+        ttk.Combobox(
+            s_row2,
+            textvariable=self.serial_stopbits_var,
+            values=["1", "1.5", "2"],
+            state="readonly",
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=4,
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Label(s_row2, text="流控", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.serial_flow_var = tk.StringVar(value="None")
+        ttk.Combobox(
+            s_row2,
+            textvariable=self.serial_flow_var,
+            values=["None", "RTS/CTS", "XON/XOFF"],
+            state="readonly",
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=8,
+        ).pack(side="left", padx=(0, 10))
+
+        tk.Frame(s_row2, width=1, height=18, bg=COLORS["border"]).pack(side="left", padx=(0, 10))
+
+        tk.Label(s_row2, text="编码", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.serial_enc_var = tk.StringVar(value="UTF-8")
+        enc_cb = ttk.Combobox(
+            s_row2,
+            textvariable=self.serial_enc_var,
+            values=["UTF-8", "GBK", "ASCII"],
+            state="readonly",
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=6,
+        )
+        enc_cb.pack(side="left", padx=(0, 8))
+        enc_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_serial_live_options())
+
+        self.serial_hex_display_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            s_row2,
+            text="HEX显示",
+            variable=self.serial_hex_display_var,
+            command=self._sync_serial_live_options,
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["surface"],
+            activeforeground=COLORS["text"],
+            font=self.ui_font,
+            cursor="hand2",
+        ).pack(side="left", padx=3)
+
+        self.serial_show_tx_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            s_row2,
+            text="显示发送",
+            variable=self.serial_show_tx_var,
+            command=self._sync_serial_live_options,
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["surface"],
+            activeforeground=COLORS["text"],
+            font=self.ui_font,
+            cursor="hand2",
+        ).pack(side="left", padx=(3, 8))
+
+        tk.Frame(s_row2, width=1, height=18, bg=COLORS["border"]).pack(side="left", padx=(0, 8))
+
+        self.serial_dtr_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            s_row2,
+            text="DTR",
+            variable=self.serial_dtr_var,
+            command=self._on_serial_dtr_changed,
+            bg=COLORS["surface"],
+            fg=COLORS["text_muted"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["surface"],
+            activeforeground=COLORS["text"],
+            font=self.ui_font,
+            cursor="hand2",
+        ).pack(side="left", padx=2)
+
+        self.serial_rts_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            s_row2,
+            text="RTS",
+            variable=self.serial_rts_var,
+            command=self._on_serial_rts_changed,
+            bg=COLORS["surface"],
+            fg=COLORS["text_muted"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["surface"],
+            activeforeground=COLORS["text"],
+            font=self.ui_font,
+            cursor="hand2",
+        ).pack(side="left", padx=2)
 
         # 2. Main Split Workspace (equal 10px outer edges)
         main_pane = tk.PanedWindow(
@@ -841,7 +1386,7 @@ class StressTerminalApp:
         left_container = tk.Frame(main_pane, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         right_container = tk.Frame(main_pane, bg=COLORS["ground"])
         main_pane.add(left_container, stretch="always", minsize=520)
-        main_pane.add(right_container, stretch="never", minsize=440, width=540)
+        main_pane.add(right_container, stretch="never", minsize=450, width=500)
 
         self._build_left_terminal(left_container)
         self._build_right_panel(right_container)
@@ -854,13 +1399,25 @@ class StressTerminalApp:
         tk.Label(filter_bar, text="包含", bg=COLORS["surface_alt"], fg=COLORS["text_secondary"], font=self.ui_bold).pack(side="left", padx=(10, 6), pady=7)
         self.filter_inc_var = tk.StringVar()
         self.filter_inc_var.trace_add("write", lambda *_: self._schedule_refilter())
-        inc_wrap, self.filter_inc_entry = _make_input(filter_bar, self.filter_inc_var, font=self.mono_small, width=18)
+        inc_wrap, self.filter_inc_entry = _make_input(
+            filter_bar,
+            self.filter_inc_var,
+            font=self.mono_small,
+            width=18,
+            placeholder="包含词条 / 正则...",
+        )
         inc_wrap.pack(side="left", fill="x", expand=True, padx=(0, 10), pady=6)
 
         tk.Label(filter_bar, text="排除", bg=COLORS["surface_alt"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 6), pady=7)
         self.filter_exc_var = tk.StringVar()
         self.filter_exc_var.trace_add("write", lambda *_: self._schedule_refilter())
-        exc_wrap, _ = _make_input(filter_bar, self.filter_exc_var, font=self.mono_small, width=15)
+        exc_wrap, _ = _make_input(
+            filter_bar,
+            self.filter_exc_var,
+            font=self.mono_small,
+            width=15,
+            placeholder="排除如 DEBUG / 心跳...",
+        )
         exc_wrap.pack(side="left", fill="x", expand=True, padx=(0, 8), pady=6)
 
         self.filter_regex_var = tk.BooleanVar(value=False)
@@ -875,6 +1432,7 @@ class StressTerminalApp:
             activebackground=COLORS["surface_alt"],
             activeforeground=COLORS["text"],
             font=self.ui_font,
+            cursor="hand2",
         ).pack(side="left", padx=4)
 
         self.filter_icase_var = tk.BooleanVar(value=True)
@@ -889,6 +1447,7 @@ class StressTerminalApp:
             activebackground=COLORS["surface_alt"],
             activeforeground=COLORS["text"],
             font=self.ui_font,
+            cursor="hand2",
         ).pack(side="left", padx=(2, 10))
 
         tk.Frame(parent, height=1, bg=COLORS["border"]).pack(fill="x")
@@ -936,6 +1495,7 @@ class StressTerminalApp:
             filter_bar2,
             text="自动滚屏",
             variable=self.autoscroll_var,
+            command=self._on_autoscroll_toggled,
             bg=COLORS["surface"],
             fg=COLORS["text_secondary"],
             selectcolor=COLORS["input_bg"],
@@ -955,63 +1515,132 @@ class StressTerminalApp:
 
         tk.Frame(parent, height=1, bg=COLORS["border"]).pack(fill="x")
 
-        # Interactive Stdin Bar at bottom of terminal (pack BEFORE expanding term_frame)
-        stdin_bar = tk.Frame(parent, bg=COLORS["surface_alt"])
-        stdin_bar.pack(fill="x", side="bottom")
+        # Interactive Bottom Dock (swaps between STDIN and Serial TX + Timed Sender)
+        self.bottom_dock = tk.Frame(parent, bg=COLORS["surface_alt"])
+        self.bottom_dock.pack(fill="x", side="bottom")
         tk.Frame(parent, height=1, bg=COLORS["border"]).pack(fill="x", side="bottom")
-        tk.Label(stdin_bar, text="STDIN ›", bg=COLORS["surface_alt"], fg=COLORS["accent"], font=self.micro_font).pack(side="left", padx=(10, 6), pady=7)
+
+        # Dock A: Script STDIN bar
+        self.stdin_dock = tk.Frame(self.bottom_dock, bg=COLORS["surface_alt"])
+        tk.Label(self.stdin_dock, text="STDIN ›", bg=COLORS["surface_alt"], fg=COLORS["accent"], font=self.micro_font).pack(side="left", padx=(10, 6), pady=7)
         self.stdin_var = tk.StringVar()
-        stdin_wrap, stdin_entry = _make_input(stdin_bar, self.stdin_var, font=self.mono_small)
+        stdin_wrap, stdin_entry = _make_input(
+            self.stdin_dock,
+            self.stdin_var,
+            font=self.mono_small,
+            placeholder="向运行中的脚本发送标准输入（回车发送）...",
+        )
         stdin_wrap.pack(side="left", fill="x", expand=True, padx=(0, 6), pady=6)
         stdin_entry.bind("<Return>", lambda _e: self._send_stdin())
-        _make_button(stdin_bar, "发送", self._send_stdin, font=self.ui_font, variant="secondary", padx=12, pady=3).pack(side="left", padx=(0, 10), pady=6)
+        _make_button(self.stdin_dock, "发送", self._send_stdin, font=self.ui_font, variant="secondary", padx=12, pady=3).pack(side="left", padx=(0, 10), pady=6)
 
-        # Terminal Output Text Widget
-        term_frame = tk.Frame(parent, bg=COLORS["bg"])
-        term_frame.pack(fill="both", expand=True)
+        # Dock B: Serial TX & Scheduled Command Sender
+        self.serial_dock = tk.Frame(self.bottom_dock, bg=COLORS["surface_alt"])
 
-        self.term_text = tk.Text(
-            term_frame,
-            bg=COLORS["bg"],
-            fg=COLORS["text"],
-            insertbackground=COLORS["accent"],
-            selectbackground=COLORS["select_bg"],
-            selectforeground=COLORS["text"],
-            font=self.mono_font,
-            wrap="none",
-            undo=False,
-            bd=0,
-            padx=12,
-            pady=10,
-            spacing1=1,
-            spacing3=2,
-            state="disabled",
+        # Collapsible Multi-Command Scheduler Drawer (packed above TX row when expanded)
+        self.sched_drawer = tk.Frame(self.serial_dock, bg=COLORS["surface"])
+        self._build_sched_drawer(self.sched_drawer)
+
+        tx_row1 = tk.Frame(self.serial_dock, bg=COLORS["surface_alt"])
+        tx_row1.pack(fill="x")
+
+        tk.Label(tx_row1, text="TX ›", bg=COLORS["surface_alt"], fg=COLORS["tx"], font=self.micro_font).pack(side="left", padx=(10, 6), pady=7)
+        self.serial_tx_var = tk.StringVar()
+        tx_wrap, self.serial_tx_entry = _make_input(
+            tx_row1,
+            self.serial_tx_var,
+            font=self.mono_small,
+            placeholder="输入串口指令 (ASCII 或 HEX 如 AA 55 01，↑↓ 切换历史)...",
         )
-        v_scroll = ttk.Scrollbar(term_frame, orient="vertical", command=self.term_text.yview, style="Dark.Vertical.TScrollbar")
-        h_scroll = tk.Scrollbar(
-            term_frame,
-            orient="horizontal",
-            command=self.term_text.xview,
+        tx_wrap.pack(side="left", fill="x", expand=True, padx=(0, 6), pady=6)
+        self.serial_tx_entry.bind("<Return>", lambda _e: self._send_serial_manual())
+        self.serial_tx_entry.bind("<Up>", lambda _e: self._cycle_tx_history(-1))
+        self.serial_tx_entry.bind("<Down>", lambda _e: self._cycle_tx_history(1))
+
+        self.serial_tx_hex_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            tx_row1,
+            text="HEX发送",
+            variable=self.serial_tx_hex_var,
             bg=COLORS["surface_alt"],
-            troughcolor=COLORS["bg"],
-            activebackground=COLORS["border_strong"],
-            bd=0,
-            highlightthickness=0,
+            fg=COLORS["text_secondary"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["surface_alt"],
+            activeforeground=COLORS["text"],
+            font=self.ui_font,
+        ).pack(side="left", padx=(0, 4))
+
+        self.serial_ending_var = tk.StringVar(value="\\r\\n")
+        ttk.Combobox(
+            tx_row1,
+            textvariable=self.serial_ending_var,
+            values=["\\r\\n", "\\n", "\\r", "无"],
+            state="readonly",
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=5,
+        ).pack(side="left", padx=(0, 6))
+
+        self.btn_serial_send = _make_button(
+            tx_row1,
+            "发送",
+            self._send_serial_manual,
+            font=self.ui_bold,
+            variant="primary",
+            padx=12,
+            pady=3,
         )
-        self.term_text.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
+        self.btn_serial_send.pack(side="left", padx=(0, 10), pady=6)
 
-        v_scroll.pack(side="right", fill="y")
-        h_scroll.pack(side="bottom", fill="x")
-        self.term_text.pack(side="left", fill="both", expand=True)
+        # Quick Single-Command Periodic Send Controls
+        tx_row2 = tk.Frame(self.serial_dock, bg=COLORS["surface"])
+        tx_row2.pack(fill="x")
+        tk.Frame(tx_row2, height=1, bg=COLORS["border"]).pack(fill="x")
 
-        # Text tags
-        self.term_text.tag_configure("ts", foreground=COLORS["text_muted"])
-        self.term_text.tag_configure("stdout", foreground=COLORS["text"])
-        self.term_text.tag_configure("stderr", foreground="#ff9e9e")
-        self.term_text.tag_configure("system", foreground=COLORS["accent"])
-        self.term_text.tag_configure("anomaly", foreground=COLORS["red"], background=COLORS["red_bg"])
-        self.term_text.tag_configure("watch", foreground=COLORS["amber"])
-        self.term_text.tag_configure("flash_line", background=COLORS["flash_bg"])
+        tx_row2_inner = tk.Frame(tx_row2, bg=COLORS["surface"])
+        tx_row2_inner.pack(fill="x", padx=10, pady=5)
+
+        self.btn_single_timer = _make_button(
+            tx_row2_inner,
+            "⏱ 定时发送",
+            self._toggle_single_timer,
+            font=self.ui_bold,
+            variant="secondary",
+            padx=9,
+            pady=2,
+        )
+        self.btn_single_timer.pack(side="left", padx=(0, 8))
+
+        tk.Label(tx_row2_inner, text="间隔(ms)", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.serial_timer_ms_var = tk.StringVar(value="1000")
+        ms_wrap, _ = _make_input(tx_row2_inner, self.serial_timer_ms_var, font=self.mono_small, width=7)
+        ms_wrap.pack(side="left", padx=(0, 8))
+
+        tk.Label(tx_row2_inner, text="次数(0=无限)", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.serial_timer_count_var = tk.StringVar(value="0")
+        cnt_wrap, _ = _make_input(tx_row2_inner, self.serial_timer_count_var, font=self.mono_small, width=5)
+        cnt_wrap.pack(side="left", padx=(0, 10))
+
+        self.btn_toggle_sched_drawer = _make_button(
+            tx_row2_inner,
+            "▴ 多指令定时 (0)",
+            self._toggle_sched_drawer,
+            font=self.ui_font,
+            variant="ghost",
+            padx=9,
+            pady=2,
+        )
+        self.btn_toggle_sched_drawer.pack(side="left")
+
+        self.serial_stats_lbl = tk.Label(
+            tx_row2_inner,
+            text="RX: 0 B | TX: 0 B | 定时: 待机",
+            bg=COLORS["surface"],
+            fg=COLORS["text_muted"],
+            font=self.mono_small,
+            anchor="e",
+        )
+        self.serial_stats_lbl.pack(side="right")
 
         # Right-click context menu on terminal
         self.term_menu = tk.Menu(
@@ -1028,7 +1657,51 @@ class StressTerminalApp:
         self.term_menu.add_command(label="以此词条过滤 (包含)", command=lambda: self._use_selection_as_filter(exclude=False))
         self.term_menu.add_command(label="以此词条过滤 (排除)", command=lambda: self._use_selection_as_filter(exclude=True))
         self.term_menu.add_command(label="添加到词条监控", command=self._use_selection_as_watch)
-        self.term_text.bind("<Button-3>", self._show_term_menu)
+
+        # Isolated Terminal Output Widgets per Mode ('script' and 'serial')
+        self._term_host = tk.Frame(parent, bg=COLORS["bg"])
+        self._term_host.pack(fill="both", expand=True)
+
+        for mode_key in ("script", "serial"):
+            ws = self._workspaces[mode_key]
+            t_frame = tk.Frame(self._term_host, bg=COLORS["bg"])
+            t_widget = tk.Text(
+                t_frame,
+                bg=COLORS["bg"],
+                fg=COLORS["text"],
+                insertbackground=COLORS["accent"],
+                selectbackground=COLORS["select_bg"],
+                selectforeground=COLORS["text"],
+                font=self.mono_font,
+                wrap="none",
+                undo=False,
+                bd=0,
+                padx=12,
+                pady=10,
+                spacing1=1,
+                spacing3=2,
+                state="disabled",
+            )
+            v_scroll = ttk.Scrollbar(t_frame, orient="vertical", command=t_widget.yview, style="Dark.Vertical.TScrollbar")
+            h_scroll = ttk.Scrollbar(t_frame, orient="horizontal", command=t_widget.xview, style="Dark.Horizontal.TScrollbar")
+            t_widget.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
+
+            v_scroll.pack(side="right", fill="y")
+            h_scroll.pack(side="bottom", fill="x")
+            t_widget.pack(side="left", fill="both", expand=True)
+
+            t_widget.tag_configure("ts", foreground=COLORS["text_muted"])
+            t_widget.tag_configure("stdout", foreground=COLORS["text"])
+            t_widget.tag_configure("stderr", foreground="#ff9e9e")
+            t_widget.tag_configure("system", foreground=COLORS["accent"])
+            t_widget.tag_configure("tx", foreground=COLORS["tx"])
+            t_widget.tag_configure("anomaly", foreground=COLORS["red"], background=COLORS["red_bg"])
+            t_widget.tag_configure("watch", foreground=COLORS["amber"])
+            t_widget.tag_configure("flash_line", background=COLORS["flash_bg"])
+            t_widget.bind("<Button-3>", self._show_term_menu)
+
+            ws.term_frame = t_frame
+            ws.term_text = t_widget
 
     def _build_right_panel(self, parent: tk.Frame) -> None:
         # --- Panel C: Bottom-Right Real-time Runtime & Progress Card (pack FIRST with side=bottom so always visible!) ---
@@ -1078,7 +1751,7 @@ class StressTerminalApp:
 
         self.prog_canvas = tk.Canvas(
             prog_row,
-            height=14,
+            height=10,
             bg=COLORS["input_bg"],
             highlightthickness=1,
             highlightbackground=COLORS["border"],
@@ -1145,32 +1818,38 @@ class StressTerminalApp:
         anom_body = tk.Frame(anomaly_card, bg=COLORS["bg"])
         anom_body.pack(fill="both", expand=True)
 
-        self.anom_text = tk.Text(
-            anom_body,
-            bg=COLORS["bg"],
-            fg=COLORS["text"],
-            selectbackground=COLORS["select_bg"],
-            selectforeground=COLORS["text"],
-            font=self.mono_small,
-            wrap="word",
-            height=10,
-            bd=0,
-            padx=10,
-            pady=8,
-            spacing1=2,
-            spacing3=3,
-            state="disabled",
-            cursor="hand2",
-        )
-        anom_scroll = ttk.Scrollbar(anom_body, orient="vertical", command=self.anom_text.yview, style="Dark.Vertical.TScrollbar")
-        self.anom_text.configure(yscrollcommand=anom_scroll.set)
-        anom_scroll.pack(side="right", fill="y")
-        self.anom_text.pack(side="left", fill="both", expand=True)
+        for mode_key in ("script", "serial"):
+            ws = self._workspaces[mode_key]
+            a_frame = tk.Frame(anom_body, bg=COLORS["bg"])
+            a_text = tk.Text(
+                a_frame,
+                bg=COLORS["bg"],
+                fg=COLORS["text"],
+                selectbackground=COLORS["select_bg"],
+                selectforeground=COLORS["text"],
+                font=self.mono_small,
+                wrap="word",
+                height=10,
+                bd=0,
+                padx=10,
+                pady=8,
+                spacing1=3,
+                spacing3=4,
+                state="disabled",
+                cursor="hand2",
+            )
+            a_scroll = ttk.Scrollbar(a_frame, orient="vertical", command=a_text.yview, style="Dark.Vertical.TScrollbar")
+            a_text.configure(yscrollcommand=a_scroll.set)
+            a_scroll.pack(side="right", fill="y")
+            a_text.pack(side="left", fill="both", expand=True)
 
-        self.anom_text.tag_configure("anom_meta", foreground=COLORS["text_muted"])
-        self.anom_text.tag_configure("anom_rule", foreground=COLORS["red"], background=COLORS["red_bg"])
-        self.anom_text.tag_configure("anom_line", foreground="#ffdede")
-        self.anom_text.bind("<Double-1>", self._on_anomaly_click)
+            a_text.tag_configure("anom_meta", foreground=COLORS["text_muted"])
+            a_text.tag_configure("anom_rule", foreground=COLORS["red"], background=COLORS["red_bg"])
+            a_text.tag_configure("anom_line", foreground="#ffdede", lmargin2=14)
+            a_text.bind("<Double-1>", self._on_anomaly_click)
+
+            ws.anom_frame = a_frame
+            ws.anom_text = a_text
 
         tk.Frame(anomaly_card, height=1, bg=COLORS["border"]).pack(fill="x")
         tk.Label(
@@ -1222,53 +1901,78 @@ class StressTerminalApp:
         ).pack(side="right", padx=(2, 4))
 
         self.watch_thresh_var = tk.StringVar()
-        thr_wrap, _ = _make_input(add_watch, self.watch_thresh_var, font=self.mono_small, width=6, fg=COLORS["amber"])
+        thr_wrap, _ = _make_input(
+            add_watch,
+            self.watch_thresh_var,
+            font=self.mono_small,
+            width=7,
+            fg=COLORS["amber"],
+            placeholder=">150",
+        )
         thr_wrap.pack(side="right", padx=(0, 4))
 
         self.watch_name_var = tk.StringVar()
-        name_wrap, _ = _make_input(add_watch, self.watch_name_var, font=self.ui_font, width=7)
+        name_wrap, _ = _make_input(
+            add_watch,
+            self.watch_name_var,
+            font=self.ui_font,
+            width=8,
+            placeholder="别名",
+        )
         name_wrap.pack(side="right", padx=(0, 5))
 
         self.watch_pat_var = tk.StringVar()
-        pat_wrap, e_pat = _make_input(add_watch, self.watch_pat_var, font=self.mono_small, width=10)
+        pat_wrap, e_pat = _make_input(
+            add_watch,
+            self.watch_pat_var,
+            font=self.mono_small,
+            width=12,
+            placeholder="监控词条 / 正则",
+        )
         pat_wrap.pack(side="left", fill="x", expand=True, padx=(0, 5))
         e_pat.bind("<Return>", lambda _e: self._add_watch_from_inputs())
 
         tk.Label(
             watch_card,
-            text="词条 / 正则（自动提取后置数值）  ·  别名（选填）  ·  阈值如 >150",
+            text="提示：自动提取词条后置数值 · 双击表格行可快速过滤日志",
             bg=COLORS["surface"],
             fg=COLORS["text_muted"],
             font=("Microsoft YaHei UI", 8),
             anchor="w",
         ).pack(fill="x", padx=10, pady=(0, 6))
 
-        # Watch table
+        # Watch table host (one isolated Treeview per mode)
         watch_tbl_frame = tk.Frame(watch_card, bg=COLORS["bg"], highlightbackground=COLORS["border"], highlightthickness=1)
         watch_tbl_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
         w_cols = ("name", "latest", "hits", "stats", "status")
-        self.watch_tree = ttk.Treeview(watch_tbl_frame, columns=w_cols, show="headings", height=4)
-        self.watch_tree.heading("name", text="监控词条")
-        self.watch_tree.heading("latest", text="当前值")
-        self.watch_tree.heading("hits", text="次数")
-        self.watch_tree.heading("stats", text="最小 / 最大 / 均值")
-        self.watch_tree.heading("status", text="状态")
+        for mode_key in ("script", "serial"):
+            ws = self._workspaces[mode_key]
+            w_frame = tk.Frame(watch_tbl_frame, bg=COLORS["bg"])
+            w_tree = ttk.Treeview(w_frame, columns=w_cols, show="headings", height=4)
+            w_tree.heading("name", text="监控词条")
+            w_tree.heading("latest", text="当前值")
+            w_tree.heading("hits", text="次数")
+            w_tree.heading("stats", text="最小 / 最大 / 均值")
+            w_tree.heading("status", text="状态")
 
-        self.watch_tree.column("name", width=95, anchor="w")
-        self.watch_tree.column("latest", width=66, anchor="e")
-        self.watch_tree.column("hits", width=46, anchor="e")
-        self.watch_tree.column("stats", width=168, anchor="center")
-        self.watch_tree.column("status", width=74, anchor="center")
+            w_tree.column("name", width=88, minwidth=70, anchor="w")
+            w_tree.column("latest", width=62, minwidth=50, anchor="e")
+            w_tree.column("hits", width=44, minwidth=36, anchor="e")
+            w_tree.column("stats", width=152, minwidth=110, anchor="center")
+            w_tree.column("status", width=68, minwidth=56, anchor="center")
 
-        w_scroll = ttk.Scrollbar(watch_tbl_frame, orient="vertical", command=self.watch_tree.yview, style="Dark.Vertical.TScrollbar")
-        self.watch_tree.configure(yscrollcommand=w_scroll.set)
-        w_scroll.pack(side="right", fill="y")
-        self.watch_tree.pack(side="left", fill="both", expand=True)
+            w_scroll = ttk.Scrollbar(w_frame, orient="vertical", command=w_tree.yview, style="Dark.Vertical.TScrollbar")
+            w_tree.configure(yscrollcommand=w_scroll.set)
+            w_scroll.pack(side="right", fill="y")
+            w_tree.pack(side="left", fill="both", expand=True)
 
-        self.watch_tree.tag_configure("alert", foreground=COLORS["red"], background=COLORS["red_bg"])
-        self.watch_tree.tag_configure("active", foreground=COLORS["green"])
-        self.watch_tree.bind("<Double-1>", self._on_watch_double_click)
+            w_tree.tag_configure("alert", foreground=COLORS["red"], background=COLORS["red_bg"])
+            w_tree.tag_configure("active", foreground=COLORS["green"])
+            w_tree.bind("<Double-1>", self._on_watch_double_click)
+
+            ws.watch_frame = w_frame
+            ws.watch_tree = w_tree
 
     def _sync_quick_mode_styles(self) -> None:
         current = self.quick_mode_var.get()
@@ -1283,10 +1987,129 @@ class StressTerminalApp:
         self._apply_filter_now()
 
     def _bind_shortcuts(self) -> None:
-        self.root.bind("<F5>", lambda _e: self._on_run_or_resume_clicked())
-        self.root.bind("<Shift-F5>", lambda _e: self.stop_run())
+        self.root.bind("<F5>", lambda _e: self._on_f5_pressed())
+        self.root.bind("<Shift-F5>", lambda _e: self._on_shift_f5_pressed())
         self.root.bind("<Control-f>", lambda _e: self.filter_inc_entry.focus_set())
         self.root.bind("<Control-comma>", lambda _e: self._open_settings())
+
+    def _on_f5_pressed(self) -> None:
+        if self.active_mode == "serial":
+            self.toggle_serial_connection()
+        else:
+            self._on_run_or_resume_clicked()
+
+    def _on_shift_f5_pressed(self) -> None:
+        if self.active_mode == "serial":
+            self.close_serial()
+        else:
+            self.stop_run()
+
+    def _switch_mode(self, mode: str) -> None:
+        if mode not in ("script", "serial"):
+            mode = "script"
+        if self._filter_after_id is not None:
+            try:
+                self.root.after_cancel(self._filter_after_id)
+            except Exception:
+                pass
+            self._filter_after_id = None
+
+        # Save outgoing workspace filter & autoscroll state (only after widgets are initialized)
+        prev_ws = self._ws(self.active_mode)
+        if hasattr(self, "filter_inc_var"):
+            prev_ws.filter_config.include_text = self.filter_inc_var.get().strip()
+            prev_ws.filter_config.exclude_text = self.filter_exc_var.get().strip()
+            prev_ws.filter_config.is_regex = self.filter_regex_var.get()
+            prev_ws.filter_config.ignore_case = self.filter_icase_var.get()
+            prev_ws.filter_config.quick_mode = self.quick_mode_var.get()
+            prev_ws.autoscroll = self.autoscroll_var.get()
+
+        self.active_mode = mode
+        self.mode_var.set(mode)
+        self._sync_mode_styles()
+
+        # Swap header & bottom send dock
+        self.script_header_frame.pack_forget()
+        self.serial_header_frame.pack_forget()
+        self.stdin_dock.pack_forget()
+        self.serial_dock.pack_forget()
+
+        if mode == "serial":
+            self.serial_header_frame.pack(fill="x")
+            self.serial_dock.pack(fill="x")
+        else:
+            self.script_header_frame.pack(fill="x")
+            self.stdin_dock.pack(fill="x")
+
+        # Swap isolated Terminal, Anomaly, and Watch widgets
+        for key, ws in self._workspaces.items():
+            if ws.term_frame is not None:
+                ws.term_frame.pack_forget()
+            if ws.anom_frame is not None:
+                ws.anom_frame.pack_forget()
+            if ws.watch_frame is not None:
+                ws.watch_frame.pack_forget()
+
+        cur_ws = self._ws(mode)
+        if cur_ws.term_frame is not None:
+            cur_ws.term_frame.pack(fill="both", expand=True)
+        if cur_ws.anom_frame is not None:
+            cur_ws.anom_frame.pack(fill="both", expand=True)
+        if cur_ws.watch_frame is not None:
+            cur_ws.watch_frame.pack(fill="both", expand=True)
+
+        # Restore incoming workspace filter bar & counters
+        self._suppress_filter_trace = True
+        try:
+            self.filter_inc_var.set(cur_ws.filter_config.include_text)
+            self.filter_exc_var.set(cur_ws.filter_config.exclude_text)
+            self.filter_regex_var.set(cur_ws.filter_config.is_regex)
+            self.filter_icase_var.set(cur_ws.filter_config.ignore_case)
+            self.quick_mode_var.set(cur_ws.filter_config.quick_mode)
+            self.autoscroll_var.set(cur_ws.autoscroll)
+        finally:
+            self._suppress_filter_trace = False
+
+        err = cur_ws.filter_config.compile()
+        self.filter_err_lbl.configure(text=err)
+        self._sync_quick_mode_styles()
+        self.line_count_lbl.configure(text=f"{cur_ws.visible_count} / {len(cur_ws.log_entries)} 行")
+        self.anom_title_lbl.configure(
+            text=f"异常自动保留 ({len(cur_ws.anomaly_entries)})",
+            fg=COLORS["red"] if len(cur_ws.anomaly_entries) > 0 else COLORS["text"],
+        )
+        self._refresh_watch_table(mode=mode)
+        self._update_bg_mode_badge()
+        self._last_clock_state = None
+        self._last_prog_bar_state = None
+        if cur_ws.pending_scroll_end:
+            cur_ws.pending_scroll_end = False
+            if cur_ws.autoscroll:
+                if cur_ws.term_text is not None:
+                    cur_ws.term_text.see("end")
+                if cur_ws.anom_text is not None:
+                    cur_ws.anom_text.see("end")
+
+    def _on_autoscroll_toggled(self) -> None:
+        self._ws().autoscroll = self.autoscroll_var.get()
+
+    def _sync_mode_styles(self) -> None:
+        current = self.mode_var.get()
+        for val, rb in self._mode_buttons.items():
+            if val == current:
+                rb.configure(bg=COLORS["accent"], fg="#ffffff", selectcolor=COLORS["accent"])
+            else:
+                rb.configure(bg=COLORS["bg"], fg=COLORS["text_muted"], selectcolor=COLORS["accent"])
+
+    def _update_bg_mode_badge(self) -> None:
+        if self.active_mode == "script" and self.serial_runner.is_connected:
+            port_dev = extract_port_device(self.serial_runner.config.port)
+            sched_txt = " · 定时发送中" if self.command_scheduler.is_running else ""
+            self.bg_mode_badge_lbl.configure(text=f"● 串口后台在线: {port_dev}{sched_txt}", fg=COLORS["green"])
+        elif self.active_mode == "serial" and self.runner.is_running:
+            self.bg_mode_badge_lbl.configure(text="● 脚本后台运行中", fg=COLORS["amber"])
+        else:
+            self.bg_mode_badge_lbl.configure(text="")
 
     # ------------------------------------------------------------------ #
     # Actions & Process Execution
@@ -1357,30 +2180,32 @@ class StressTerminalApp:
             self.cmd_history = self.cmd_history[:15]
             self.cmd_combo["values"] = self.cmd_history
 
+        ws_script = self._ws("script")
         self._paused_runner_snapshot = None
         self._clear_session_checkpoint()
         self.repeat_count = repeat
         self.current_run_idx = 1
-        self.current_run_pct = 0.0
-        self.overall_pct = 0.0
+        ws_script.current_run_pct = 0.0
+        ws_script.overall_pct = 0.0
         self.base_elapsed = 0.0
         self.last_elapsed = 0.0
         self.run_start_monotonic = time.monotonic()
         self.run_status = "running"
-        self.progress_detail = f"启动中... (循环 1/{self.repeat_count})" if self.repeat_count > 1 else "正在运行..."
-        self.anomaly_detector.reset_state()
+        ws_script.progress_detail = f"启动中... (循环 1/{self.repeat_count})" if self.repeat_count > 1 else "正在运行..."
+        ws_script.anomaly_detector.reset_state()
 
         _set_button_state(self.btn_run, "disabled", text="▶ 运行 (F5)")
         _set_button_state(self.btn_pause, "normal")
         _set_button_state(self.btn_stop, "normal")
-        self._append_system_line(f"工作目录: {cwd or os.getcwd()}")
-        self._append_system_line(f"开始执行: {cmd} (循环次数: {self.repeat_count})")
+        self._append_system_line(f"工作目录: {cwd or os.getcwd()}", mode="script")
+        self._append_system_line(f"开始执行: {cmd} (循环次数: {self.repeat_count})", mode="script")
 
         self.runner.start(command=cmd, repeat_count=self.repeat_count, cwd=cwd or None)
 
     def pause_run(self) -> None:
         if not self.runner.is_running:
             return
+        ws_script = self._ws("script")
         snap = self.runner.pause(detach=False)
         self._drain_pending_events_sync()
         if self.run_start_monotonic is not None:
@@ -1389,17 +2214,18 @@ class StressTerminalApp:
         self.last_elapsed = self.base_elapsed
         self._paused_runner_snapshot = snap
         self.run_status = "paused"
-        self.progress_detail = f"已暂停 ({self.overall_pct:.1f}%)"
+        ws_script.progress_detail = f"已暂停 ({ws_script.overall_pct:.1f}%)"
         _set_button_state(self.btn_run, "normal", text="▶ 继续 (F5)")
         _set_button_state(self.btn_pause, "disabled")
         _set_button_state(self.btn_stop, "normal")
-        self._append_system_line("进程已暂停，退出应用也可保留当前进度，点击「▶ 继续 (F5)」恢复执行。")
+        self._append_system_line("进程已暂停，退出应用也可保留当前进度，点击「▶ 继续 (F5)」恢复执行。", mode="script")
         self._drain_pending_events_sync()
         self._save_session_checkpoint()
 
     def resume_run(self) -> None:
         if self.runner.is_running or not self._paused_runner_snapshot:
             return
+        ws_script = self._ws("script")
         snap = self._paused_runner_snapshot
         ok = self.runner.resume_from_snapshot(snap)
         self._drain_pending_events_sync()
@@ -1407,7 +2233,7 @@ class StressTerminalApp:
             self._paused_runner_snapshot = None
             self.run_start_monotonic = time.monotonic()
             self.run_status = "running"
-            self.progress_detail = (
+            ws_script.progress_detail = (
                 f"已恢复运行 (轮次 {self.current_run_idx}/{self.repeat_count})"
                 if self.repeat_count > 1
                 else "已恢复运行..."
@@ -1415,7 +2241,7 @@ class StressTerminalApp:
             _set_button_state(self.btn_run, "disabled", text="▶ 运行 (F5)")
             _set_button_state(self.btn_pause, "normal")
             _set_button_state(self.btn_stop, "normal")
-            self._append_system_line("已恢复进程，继续上次进度运行...")
+            self._append_system_line("已恢复进程，继续上次进度运行...", mode="script")
             self._clear_session_checkpoint()
         else:
             self._paused_runner_snapshot = None
@@ -1423,20 +2249,21 @@ class StressTerminalApp:
             _set_button_state(self.btn_run, "normal", text="▶ 运行 (F5)")
             _set_button_state(self.btn_pause, "disabled")
             _set_button_state(self.btn_stop, "disabled")
-            self._append_system_line("原暂停进程已不在运行，已保留历史日志与进度，点击「▶ 运行 (F5)」可重新启动。")
+            self._append_system_line("原暂停进程已不在运行，已保留历史日志与进度，点击「▶ 运行 (F5)」可重新启动。", mode="script")
             self._clear_session_checkpoint()
 
     def stop_run(self) -> None:
         if not self.runner.is_running and self.run_status != "paused":
             return
+        ws_script = self._ws("script")
         was_paused = self.run_status == "paused"
-        self._append_system_line("正在停止进程...")
+        self._append_system_line("正在停止进程...", mode="script")
         self.runner.stop()
         if was_paused:
             self._paused_runner_snapshot = None
             self.run_start_monotonic = None
             self.run_status = "stopped"
-            self.progress_detail = "已手动停止"
+            ws_script.progress_detail = "已手动停止"
             _set_button_state(self.btn_run, "normal", text="▶ 运行 (F5)")
             _set_button_state(self.btn_pause, "disabled")
             _set_button_state(self.btn_stop, "disabled")
@@ -1447,24 +2274,573 @@ class StressTerminalApp:
         if not self.runner.is_running:
             return
         if self.runner.send_stdin(text):
-            self._append_system_line(f"STDIN << {text}")
+            self._append_system_line(f"STDIN << {text}", mode="script")
             self.stdin_var.set("")
 
-    def _append_system_line(self, message: str) -> None:
+    def _append_system_line(self, message: str, mode: Optional[str] = None) -> None:
         self.event_queue.put({
             "type": "line",
+            "mode": mode or self.active_mode,
             "stream": "system",
             "text": f"[StressTerm] {message}",
         })
 
     # ------------------------------------------------------------------ #
+    # Serial Port & Scheduled Command Sender
+    # ------------------------------------------------------------------ #
+    def _build_sched_drawer(self, parent: tk.Frame) -> None:
+        tk.Frame(parent, height=1, bg=COLORS["border"]).pack(fill="x")
+
+        hdr = tk.Frame(parent, bg=COLORS["surface_alt"])
+        hdr.pack(fill="x", padx=10, pady=(6, 4))
+
+        tk.Label(hdr, text="SCHEDULE", bg=COLORS["accent_bg"], fg=COLORS["accent"], font=self.micro_font, padx=6, pady=2).pack(side="left", padx=(0, 8))
+        tk.Label(hdr, text="多指令定时队列", bg=COLORS["surface_alt"], fg=COLORS["text"], font=self.ui_bold).pack(side="left", padx=(0, 10))
+
+        self.sched_mode_var = tk.StringVar(value="independent")
+        for lbl, val in [("独立周期", "independent"), ("顺序轮询", "sequential")]:
+            tk.Radiobutton(
+                hdr,
+                text=lbl,
+                variable=self.sched_mode_var,
+                value=val,
+                bg=COLORS["surface_alt"],
+                fg=COLORS["text_secondary"],
+                selectcolor=COLORS["input_bg"],
+                activebackground=COLORS["surface_alt"],
+                activeforeground=COLORS["text"],
+                font=self.ui_font,
+            ).pack(side="left", padx=3)
+
+        tk.Label(hdr, text="轮次(0=无限)", bg=COLORS["surface_alt"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(8, 4))
+        self.sched_rounds_var = tk.StringVar(value="0")
+        rnd_wrap, _ = _make_input(hdr, self.sched_rounds_var, font=self.mono_small, width=4)
+        rnd_wrap.pack(side="left", padx=(0, 8))
+
+        self.sched_immediate_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            hdr,
+            text="立即首帧",
+            variable=self.sched_immediate_var,
+            bg=COLORS["surface_alt"],
+            fg=COLORS["text_muted"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["surface_alt"],
+            activeforeground=COLORS["text"],
+            font=self.ui_font,
+        ).pack(side="left", padx=(0, 8))
+
+        _make_button(hdr, "删除", self._delete_sched_selected, font=self.ui_font, variant="danger", padx=8, pady=2).pack(side="right")
+        _make_button(hdr, "启用/停用", self._toggle_sched_selected, font=self.ui_font, variant="secondary", padx=8, pady=2).pack(side="right", padx=(0, 5))
+        _make_button(hdr, "单发选中", self._send_sched_selected_once, font=self.ui_font, variant="ghost", padx=8, pady=2).pack(side="right", padx=(0, 5))
+        self.btn_multi_timer = _make_button(hdr, "▶ 启动队列", self._toggle_multi_timer, font=self.ui_bold, variant="primary", padx=10, pady=2)
+        self.btn_multi_timer.pack(side="right", padx=(0, 6))
+
+        # Inline Add Row
+        add_row = tk.Frame(parent, bg=COLORS["surface"])
+        add_row.pack(fill="x", padx=10, pady=(2, 6))
+
+        tk.Label(add_row, text="名称", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.sched_add_name_var = tk.StringVar()
+        sn_wrap, _ = _make_input(add_row, self.sched_add_name_var, font=self.ui_font, width=10, placeholder="名称")
+        sn_wrap.pack(side="left", padx=(0, 6))
+
+        tk.Label(add_row, text="指令", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.sched_add_cmd_var = tk.StringVar()
+        sc_wrap, sc_entry = _make_input(add_row, self.sched_add_cmd_var, font=self.mono_small, width=18, placeholder="ASCII 或 HEX 指令...")
+        sc_wrap.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        sc_entry.bind("<Return>", lambda _e: self._add_sched_from_inputs())
+
+        tk.Label(add_row, text="间隔ms", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.sched_add_ms_var = tk.StringVar(value="1000")
+        sm_wrap, _ = _make_input(add_row, self.sched_add_ms_var, font=self.mono_small, width=6)
+        sm_wrap.pack(side="left", padx=(0, 6))
+
+        tk.Label(add_row, text="次数", bg=COLORS["surface"], fg=COLORS["text_muted"], font=self.ui_font).pack(side="left", padx=(0, 4))
+        self.sched_add_limit_var = tk.StringVar(value="0")
+        sl_wrap, _ = _make_input(add_row, self.sched_add_limit_var, font=self.mono_small, width=4)
+        sl_wrap.pack(side="left", padx=(0, 6))
+
+        self.sched_add_hex_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            add_row,
+            text="HEX",
+            variable=self.sched_add_hex_var,
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["surface"],
+            activeforeground=COLORS["text"],
+            font=self.ui_font,
+        ).pack(side="left", padx=(0, 4))
+
+        self.sched_add_ending_var = tk.StringVar(value="\\r\\n")
+        ttk.Combobox(
+            add_row,
+            textvariable=self.sched_add_ending_var,
+            values=["\\r\\n", "\\n", "\\r", "无"],
+            state="readonly",
+            font=self.mono_small,
+            style="Dark.TCombobox",
+            width=5,
+        ).pack(side="left", padx=(0, 6))
+
+        _make_button(add_row, "+ 添加", self._add_sched_from_inputs, font=self.ui_bold, variant="primary", padx=10, pady=2).pack(side="left")
+
+        tbl_wrap = tk.Frame(parent, bg=COLORS["bg"], highlightbackground=COLORS["border"], highlightthickness=1)
+        tbl_wrap.pack(fill="x", padx=10, pady=(0, 8))
+
+        cols = ("enabled", "name", "command", "fmt", "interval", "limit", "sent")
+        self.sched_tree = ttk.Treeview(tbl_wrap, columns=cols, show="headings", height=4)
+        self.sched_tree.heading("enabled", text="启用")
+        self.sched_tree.heading("name", text="名称")
+        self.sched_tree.heading("command", text="指令内容")
+        self.sched_tree.heading("fmt", text="格式")
+        self.sched_tree.heading("interval", text="间隔(ms)")
+        self.sched_tree.heading("limit", text="次数")
+        self.sched_tree.heading("sent", text="已发")
+
+        self.sched_tree.column("enabled", width=42, anchor="center")
+        self.sched_tree.column("name", width=90, anchor="w")
+        self.sched_tree.column("command", width=210, anchor="w")
+        self.sched_tree.column("fmt", width=72, anchor="center")
+        self.sched_tree.column("interval", width=68, anchor="e")
+        self.sched_tree.column("limit", width=52, anchor="e")
+        self.sched_tree.column("sent", width=52, anchor="e")
+
+        s_scroll = ttk.Scrollbar(tbl_wrap, orient="vertical", command=self.sched_tree.yview, style="Dark.Vertical.TScrollbar")
+        self.sched_tree.configure(yscrollcommand=s_scroll.set)
+        s_scroll.pack(side="right", fill="y")
+        self.sched_tree.pack(side="left", fill="both", expand=True)
+
+        self.sched_tree.tag_configure("disabled", foreground=COLORS["text_muted"])
+        self.sched_tree.tag_configure("enabled", foreground=COLORS["text"])
+        self.sched_tree.bind("<Double-1>", lambda _e: self._toggle_sched_selected())
+
+    def _toggle_sched_drawer(self) -> None:
+        self._sched_drawer_visible = not self._sched_drawer_visible
+        if self._sched_drawer_visible:
+            # Pack drawer above tx_row1 inside serial_dock
+            children = self.serial_dock.winfo_children()
+            anchor = children[1] if len(children) > 1 else None
+            if anchor is not None:
+                self.sched_drawer.pack(fill="x", before=anchor)
+            else:
+                self.sched_drawer.pack(fill="x")
+        else:
+            self.sched_drawer.pack_forget()
+        self._refresh_sched_toggle_label()
+
+    def _refresh_sched_toggle_label(self) -> None:
+        arrow = "▾" if self._sched_drawer_visible else "▴"
+        enabled_cnt = sum(1 for item in self.scheduled_commands if item.enabled)
+        self.btn_toggle_sched_drawer.configure(text=f"{arrow} 多指令定时 ({enabled_cnt}/{len(self.scheduled_commands)})")
+
+    def _refresh_sched_tree(self) -> None:
+        selected = set(self.sched_tree.selection())
+        self.sched_tree.delete(*self.sched_tree.get_children())
+        for idx, item in enumerate(self.scheduled_commands):
+            fmt = "HEX" if item.is_hex else f"TXT {item.line_ending}"
+            limit_s = "无限" if item.repeat_limit <= 0 else str(item.repeat_limit)
+            iid = str(idx)
+            self.sched_tree.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    "✓" if item.enabled else "✕",
+                    item.name or f"指令{idx + 1}",
+                    item.command,
+                    fmt,
+                    item.interval_ms,
+                    limit_s,
+                    item.sent_count,
+                ),
+                tags=("enabled" if item.enabled else "disabled",),
+            )
+            if iid in selected:
+                self.sched_tree.selection_add(iid)
+        self._refresh_sched_toggle_label()
+
+    def _add_sched_from_inputs(self) -> None:
+        cmd = self.sched_add_cmd_var.get()
+        is_hex = self.sched_add_hex_var.get()
+        ending = self.sched_add_ending_var.get()
+        try:
+            encode_serial_payload(cmd, is_hex=is_hex, line_ending=ending, encoding=self.serial_enc_var.get().lower())
+        except ValueError as exc:
+            messagebox.showerror("指令格式错误", str(exc))
+            return
+
+        try:
+            interval_ms = max(10, int(self.sched_add_ms_var.get().strip()))
+        except ValueError:
+            messagebox.showerror("参数无效", "发送间隔必须为大于等于 10 的整数（毫秒）。")
+            return
+
+        try:
+            limit = max(0, int(self.sched_add_limit_var.get().strip()))
+        except ValueError:
+            limit = 0
+
+        name = self.sched_add_name_var.get().strip() or cmd.strip()[:16] or f"指令{len(self.scheduled_commands) + 1}"
+        item = ScheduledCommand(
+            name=name,
+            command=cmd,
+            is_hex=is_hex,
+            line_ending=ending,
+            interval_ms=interval_ms,
+            repeat_limit=limit,
+            enabled=True,
+        )
+        self.scheduled_commands.append(item)
+        self.sched_add_name_var.set("")
+        self.sched_add_cmd_var.set("")
+        self._refresh_sched_tree()
+
+    def _toggle_sched_selected(self) -> None:
+        sel = self.sched_tree.selection()
+        if not sel:
+            return
+        for iid in sel:
+            idx = int(iid)
+            if 0 <= idx < len(self.scheduled_commands):
+                self.scheduled_commands[idx].enabled = not self.scheduled_commands[idx].enabled
+        self._refresh_sched_tree()
+
+    def _delete_sched_selected(self) -> None:
+        sel = self.sched_tree.selection()
+        if not sel:
+            return
+        for idx in sorted((int(x) for x in sel), reverse=True):
+            if 0 <= idx < len(self.scheduled_commands):
+                del self.scheduled_commands[idx]
+        self._refresh_sched_tree()
+
+    def _send_sched_selected_once(self) -> None:
+        sel = self.sched_tree.selection()
+        if not sel:
+            return
+        if not self.serial_runner.is_connected:
+            messagebox.showwarning("提示", "请先打开串口再发送指令。")
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.scheduled_commands):
+            item = self.scheduled_commands[idx]
+            try:
+                payload = encode_serial_payload(
+                    item.command,
+                    is_hex=item.is_hex,
+                    line_ending=item.line_ending,
+                    encoding=self.serial_enc_var.get().lower(),
+                )
+            except ValueError as exc:
+                messagebox.showerror("指令格式错误", str(exc))
+                return
+            label = f"[HEX] {format_hex_bytes(payload)}" if item.is_hex else item.command
+            if self.serial_runner.send_bytes(payload, display_label=label):
+                item.sent_count += 1
+                self._refresh_sched_tree()
+                self._update_serial_stats_label()
+
+    def _refresh_serial_ports(self, keep_current: bool = True) -> None:
+        current_raw = self.serial_port_var.get().strip()
+        current_dev = extract_port_device(current_raw)
+        ports = list_serial_ports()
+        labels = [p.label for p in ports]
+        self.serial_port_combo["values"] = labels
+
+        if keep_current and current_raw:
+            matched = next((p.label for p in ports if p.device == current_dev), None)
+            if matched:
+                self.serial_port_var.set(matched)
+            elif not labels:
+                self.serial_port_var.set(current_raw)
+        elif labels:
+            self.serial_port_var.set(labels[0])
+
+    def _build_serial_config_from_ui(self) -> SerialConfig:
+        try:
+            baud = max(110, int(self.serial_baud_var.get().strip()))
+        except ValueError as exc:
+            raise ValueError("波特率必须是正整数（例如 115200）") from exc
+        return SerialConfig(
+            port=extract_port_device(self.serial_port_var.get()),
+            baudrate=baud,
+            bytesize=int(self.serial_bytesize_var.get()),
+            parity=self.serial_parity_var.get(),
+            stopbits=self.serial_stopbits_var.get(),
+            flow_control=self.serial_flow_var.get(),
+            encoding=self.serial_enc_var.get().lower(),
+            dtr=self.serial_dtr_var.get(),
+            rts=self.serial_rts_var.get(),
+        )
+
+    def toggle_serial_connection(self) -> None:
+        if self.serial_runner.is_connected:
+            self.close_serial()
+        else:
+            self.open_serial()
+
+    def open_serial(self) -> None:
+        if self.serial_runner.is_connected:
+            return
+        ws_serial = self._ws("serial")
+        try:
+            cfg = self._build_serial_config_from_ui()
+            if not cfg.port:
+                messagebox.showwarning("提示", "请选择或输入要连接的串口设备（如 COM11）。")
+                return
+            ws_serial.anomaly_detector.reset_state()
+            self.serial_runner.open(
+                cfg,
+                hex_display=self.serial_hex_display_var.get(),
+                show_tx=self.serial_show_tx_var.get(),
+            )
+        except Exception as exc:
+            messagebox.showerror("打开串口失败", str(exc))
+            return
+
+        self.serial_connected_since = time.monotonic()
+        self.serial_last_elapsed = 0.0
+        ws_serial.current_run_pct = 0.0
+        ws_serial.overall_pct = 0.0
+        ws_serial.progress_detail = f"{cfg.port} · {cfg.baudrate} {cfg.bytesize}{cfg.parity[0]}{cfg.stopbits}"
+        _set_button_variant(self.btn_serial_connect, "danger", text="⏹ 关闭串口 (F5)")
+        _set_button_state(self.btn_serial_connect, "normal")
+        _set_button_state(self.btn_serial_pause, "normal", text="⏸ 暂停显示")
+        self._append_system_line(
+            f"串口已打开: {cfg.port} ({cfg.baudrate}, {cfg.bytesize}{cfg.parity[0]}{cfg.stopbits}, 流控={cfg.flow_control})",
+            mode="serial",
+        )
+        self._update_serial_stats_label()
+        self._update_bg_mode_badge()
+
+    def close_serial(self) -> None:
+        if self.command_scheduler.is_running:
+            self.command_scheduler.stop()
+            self._sync_timer_button_states()
+        if not self.serial_runner.is_connected:
+            return
+        if self.serial_connected_since is not None:
+            self.serial_last_elapsed = time.monotonic() - self.serial_connected_since
+            self.serial_connected_since = None
+        self.serial_runner.close()
+        self._set_serial_disconnected_ui("串口已关闭")
+
+    def _set_serial_disconnected_ui(self, detail: str) -> None:
+        self.serial_status_detail = detail
+        _set_button_variant(self.btn_serial_connect, "primary", text="▶ 打开串口 (F5)")
+        _set_button_state(self.btn_serial_connect, "normal")
+        _set_button_state(self.btn_serial_pause, "disabled", text="⏸ 暂停显示")
+        self._sync_timer_button_states()
+        self._update_serial_stats_label()
+        self._update_bg_mode_badge()
+
+    def _toggle_serial_display_pause(self) -> None:
+        if not self.serial_runner.is_connected:
+            return
+        paused = not self.serial_runner.display_paused
+        self.serial_runner.display_paused = paused
+        _set_button_state(
+            self.btn_serial_pause,
+            "normal",
+            text="▶ 恢复显示" if paused else "⏸ 暂停显示",
+        )
+        self._append_system_line(
+            "串口接收显示已暂停（连接保持）" if paused else "串口接收显示已恢复",
+            mode="serial",
+        )
+
+    def _sync_serial_live_options(self) -> None:
+        self.serial_runner.hex_display = self.serial_hex_display_var.get()
+        self.serial_runner.show_tx = self.serial_show_tx_var.get()
+        self.serial_runner.config.encoding = self.serial_enc_var.get().lower()
+
+    def _on_serial_dtr_changed(self) -> None:
+        self.serial_runner.set_dtr(self.serial_dtr_var.get())
+
+    def _on_serial_rts_changed(self) -> None:
+        self.serial_runner.set_rts(self.serial_rts_var.get())
+
+    def _send_serial_manual(self) -> None:
+        if not self.serial_runner.is_connected:
+            messagebox.showwarning("提示", "请先打开串口后再发送指令。")
+            return
+        cmd = self.serial_tx_var.get()
+        is_hex = self.serial_tx_hex_var.get()
+        ending = self.serial_ending_var.get()
+        try:
+            payload = encode_serial_payload(
+                cmd,
+                is_hex=is_hex,
+                line_ending=ending,
+                encoding=self.serial_enc_var.get().lower(),
+            )
+        except ValueError as exc:
+            messagebox.showerror("发送失败", str(exc))
+            return
+
+        label = f"[HEX] {format_hex_bytes(payload)}" if is_hex else cmd
+        if self.serial_runner.send_bytes(payload, display_label=label):
+            if cmd and (not self.serial_tx_history or self.serial_tx_history[0] != cmd):
+                self.serial_tx_history.insert(0, cmd)
+                self.serial_tx_history = self.serial_tx_history[:30]
+            self._tx_hist_idx = -1
+            self._update_serial_stats_label()
+
+    def _cycle_tx_history(self, delta: int) -> str:
+        if not self.serial_tx_history:
+            return "break"
+        new_idx = self._tx_hist_idx - delta
+        if new_idx < 0:
+            self._tx_hist_idx = -1
+            self.serial_tx_var.set("")
+            return "break"
+        new_idx = min(len(self.serial_tx_history) - 1, new_idx)
+        self._tx_hist_idx = new_idx
+        self.serial_tx_var.set(self.serial_tx_history[new_idx])
+        self.serial_tx_entry.icursor("end")
+        return "break"
+
+    def _scheduler_send_payload(self, payload: bytes, label: str) -> bool:
+        if not self.serial_runner.is_connected:
+            return False
+        return self.serial_runner.send_bytes(payload, display_label=label)
+
+    def _toggle_single_timer(self) -> None:
+        if self.command_scheduler.is_running and self._active_sched_source == "single":
+            self.command_scheduler.stop()
+            self._active_sched_source = ""
+            self._sync_timer_button_states()
+            self._update_serial_stats_label()
+            return
+
+        if not self.serial_runner.is_connected:
+            messagebox.showwarning("提示", "请先打开串口再启动定时发送。")
+            return
+
+        cmd = self.serial_tx_var.get()
+        is_hex = self.serial_tx_hex_var.get()
+        ending = self.serial_ending_var.get()
+        try:
+            encode_serial_payload(cmd, is_hex=is_hex, line_ending=ending, encoding=self.serial_enc_var.get().lower())
+            interval_ms = max(10, int(self.serial_timer_ms_var.get().strip()))
+            repeat_limit = max(0, int(self.serial_timer_count_var.get().strip() or "0"))
+        except ValueError as exc:
+            messagebox.showerror("定时参数有误", str(exc))
+            return
+
+        self._active_sched_source = "single"
+        self._sched_target_total = repeat_limit
+        self.command_scheduler.start_single(
+            command=cmd,
+            is_hex=is_hex,
+            line_ending=ending,
+            interval_ms=interval_ms,
+            repeat_limit=repeat_limit,
+            send_immediately=True,
+        )
+        self._sync_timer_button_states()
+        self._update_serial_stats_label()
+        self._update_bg_mode_badge()
+        self._append_system_line(
+            f"已启动定时发送: 每 {interval_ms} ms 发送一次 ({'无限循环' if repeat_limit == 0 else f'共 {repeat_limit} 次'})",
+            mode="serial",
+        )
+
+    def _toggle_multi_timer(self) -> None:
+        if self.command_scheduler.is_running and self._active_sched_source == "multi":
+            self.command_scheduler.stop()
+            self._active_sched_source = ""
+            self._sync_timer_button_states()
+            self._update_serial_stats_label()
+            return
+
+        if not self.serial_runner.is_connected:
+            messagebox.showwarning("提示", "请先打开串口再启动多指令定时。")
+            return
+
+        try:
+            seq_rounds = max(0, int(self.sched_rounds_var.get().strip() or "0"))
+        except ValueError:
+            seq_rounds = 0
+
+        enabled_items = [t for t in self.scheduled_commands if t.enabled]
+        if not enabled_items:
+            messagebox.showwarning("提示", "请先在列表中至少添加并启用一条指令。")
+            return
+
+        mode = self.sched_mode_var.get()
+        if mode == "sequential" and seq_rounds > 0:
+            self._sched_target_total = len(enabled_items) * seq_rounds
+        elif mode == "independent" and all(t.repeat_limit > 0 for t in enabled_items):
+            self._sched_target_total = sum(t.repeat_limit for t in enabled_items)
+        else:
+            self._sched_target_total = 0
+
+        try:
+            self.command_scheduler.start_tasks(
+                tasks=self.scheduled_commands,
+                mode=mode,
+                seq_rounds=seq_rounds,
+                send_immediately=self.sched_immediate_var.get(),
+                source="multi",
+            )
+        except Exception as exc:
+            messagebox.showerror("启动队列失败", str(exc))
+            return
+
+        self._active_sched_source = "multi"
+        self._refresh_sched_tree()
+        self._sync_timer_button_states()
+        self._update_serial_stats_label()
+        self._update_bg_mode_badge()
+        mode_desc = "顺序轮询" if mode == "sequential" else "独立周期"
+        self._append_system_line(f"已启动多指令定时 ({mode_desc}, 启用 {len(enabled_items)} 条)", mode="serial")
+
+    def _sync_timer_button_states(self) -> None:
+        running = self.command_scheduler.is_running
+        if running and self._active_sched_source == "single":
+            _set_button_variant(self.btn_single_timer, "warning", text="⏹ 停止定时")
+        else:
+            _set_button_variant(self.btn_single_timer, "secondary", text="⏱ 定时发送")
+
+        if running and self._active_sched_source == "multi":
+            _set_button_variant(self.btn_multi_timer, "warning", text="⏹ 停止队列")
+        else:
+            _set_button_variant(self.btn_multi_timer, "primary", text="▶ 启动队列")
+
+    def _update_serial_stats_label(self) -> None:
+        if self.command_scheduler.is_running:
+            timer_s = f"定时中 ({self.command_scheduler.total_sent} 次)"
+            fg_color = COLORS["green"]
+        else:
+            timer_s = "定时: 待机"
+            fg_color = COLORS["text_secondary"] if self.serial_runner.is_connected else COLORS["text_muted"]
+        rx_s = _format_bytes(self.serial_runner.rx_bytes)
+        tx_s = _format_bytes(self.serial_runner.tx_bytes)
+        self.serial_stats_lbl.configure(
+            text=f"RX {rx_s} · TX {tx_s} · {timer_s}",
+            fg=fg_color,
+        )
+
+    # ------------------------------------------------------------------ #
     # Event Processing & Rendering
     # ------------------------------------------------------------------ #
-    def _drain_pending_events_sync(self, max_batch: int = 5000) -> None:
+    def _drain_pending_events_sync(self, max_batch: int = 5000, max_duration_sec: float = 0.0) -> None:
         processed = 0
-        watch_dirty = False
+        watch_dirty_modes: set[str] = set()
+        line_dirty_modes: set[str] = set()
+        term_batches: dict[str, list[tuple[LogEntry, str]]] = {"script": [], "serial": []}
+        anom_batches: dict[str, list[LogEntry]] = {"script": [], "serial": []}
+        ws_script = self._ws("script")
+        ws_serial = self._ws("serial")
+        start_ts = time.monotonic()
 
         while processed < max_batch:
+            if max_duration_sec > 0.0 and processed >= 32 and (time.monotonic() - start_ts) >= max_duration_sec:
+                break
             try:
                 ev = self.event_queue.get_nowait()
             except queue.Empty:
@@ -1473,21 +2849,40 @@ class StressTerminalApp:
             etype = ev.get("type")
 
             if etype == "line":
-                w_hit = self._handle_log_line(ev["stream"], ev["text"])
+                ev_mode = ev.get("mode") or self.active_mode
+                line_dirty_modes.add(ev_mode)
+                w_hit = self._handle_log_line(
+                    ev["stream"],
+                    ev["text"],
+                    mode=ev_mode,
+                    term_batch=term_batches[ev_mode],
+                    anom_batch=anom_batches[ev_mode],
+                )
                 if w_hit:
-                    watch_dirty = True
+                    watch_dirty_modes.add(ev_mode)
             elif etype == "run_start":
                 self.current_run_idx = ev["run_idx"]
-                self.current_run_pct = 0.0
+                ws_script.current_run_pct = 0.0
                 if self.repeat_count > 1:
-                    self._append_system_line(f"--- 开始第 {self.current_run_idx}/{self.repeat_count} 轮压测 ---")
-                    self._recompute_overall_progress()
+                    self._append_system_line(
+                        f"--- 开始第 {self.current_run_idx}/{self.repeat_count} 轮压测 ---",
+                        mode="script",
+                    )
+                    self._recompute_overall_progress(mode="script")
             elif etype == "run_end":
                 rc = ev["returncode"]
                 if rc != 0:
-                    self._handle_log_line("stderr", f"[EXIT_CODE] 第 {ev['run_idx']} 轮退出码非零: {rc}", force_anomaly="EXIT_CODE")
-                self.current_run_pct = 100.0
-                self._recompute_overall_progress()
+                    line_dirty_modes.add("script")
+                    self._handle_log_line(
+                        "stderr",
+                        f"[EXIT_CODE] 第 {ev['run_idx']} 轮退出码非零: {rc}",
+                        force_anomaly="EXIT_CODE",
+                        mode="script",
+                        term_batch=term_batches["script"],
+                        anom_batch=anom_batches["script"],
+                    )
+                ws_script.current_run_pct = 100.0
+                self._recompute_overall_progress(mode="script")
             elif etype == "finished":
                 if self.run_start_monotonic is not None:
                     self.last_elapsed = self.base_elapsed + (time.monotonic() - self.run_start_monotonic)
@@ -1502,56 +2897,140 @@ class StressTerminalApp:
                 self._clear_session_checkpoint()
                 if stopped:
                     self.run_status = "stopped"
-                    self.progress_detail = "已手动停止"
-                elif rc != 0 or len(self.anomaly_entries) > 0:
+                    ws_script.progress_detail = "已手动停止"
+                elif rc != 0 or len(ws_script.anomaly_entries) > 0:
                     self.run_status = "error" if rc != 0 else "done"
                     if rc == 0:
-                        self.overall_pct = 100.0
-                    self.progress_detail = f"执行结束 (退出码 {rc}, 异常 {len(self.anomaly_entries)} 条)"
+                        ws_script.overall_pct = 100.0
+                    ws_script.progress_detail = f"执行结束 (退出码 {rc}, 异常 {len(ws_script.anomaly_entries)} 条)"
                 else:
                     self.run_status = "done"
-                    self.overall_pct = 100.0
-                    self.progress_detail = "全部完成 (退出码 0)"
-                self._append_system_line(self.progress_detail)
+                    ws_script.overall_pct = 100.0
+                    ws_script.progress_detail = "全部完成 (退出码 0)"
+                self._append_system_line(ws_script.progress_detail, mode="script")
+                self._update_bg_mode_badge()
+            elif etype == "serial_error":
+                line_dirty_modes.add("serial")
+                self._handle_log_line(
+                    "stderr",
+                    f"[SERIAL] {ev.get('message', '')}",
+                    mode="serial",
+                    term_batch=term_batches["serial"],
+                    anom_batch=anom_batches["serial"],
+                )
+            elif etype == "serial_closed":
+                if self.command_scheduler.is_running:
+                    self.command_scheduler.stop()
+                    self._active_sched_source = ""
+                if self.serial_connected_since is not None:
+                    self.serial_last_elapsed = time.monotonic() - self.serial_connected_since
+                    self.serial_connected_since = None
+                if ev.get("unexpected"):
+                    self._set_serial_disconnected_ui("串口异常断开")
+                else:
+                    self._set_serial_disconnected_ui("串口已关闭")
+                    self._append_system_line("串口已关闭", mode="serial")
+            elif etype == "schedule_tick":
+                if ev.get("source") == "multi" and self._sched_drawer_visible:
+                    self._refresh_sched_tree()
+                self._update_serial_stats_label()
+                if self._sched_target_total > 0:
+                    pct = min(100.0, (ev.get("total_sent", 0) / self._sched_target_total) * 100.0)
+                    ws_serial.current_run_pct = pct
+                    ws_serial.overall_pct = pct
+            elif etype == "schedule_stopped":
+                self._active_sched_source = ""
+                self._sync_timer_button_states()
+                self._update_serial_stats_label()
+                self._update_bg_mode_badge()
+            elif etype == "schedule_done":
+                self._active_sched_source = ""
+                self._sync_timer_button_states()
+                self._update_serial_stats_label()
+                self._update_bg_mode_badge()
+                if self._sched_drawer_visible:
+                    self._refresh_sched_tree()
+                self._append_system_line(f"定时发送任务已完成，共发送 {ev.get('total_sent', 0)} 次", mode="serial")
 
-        if watch_dirty:
-            self._refresh_watch_table()
+        for mode_key in ("script", "serial"):
+            if anom_batches[mode_key]:
+                self._flush_anomaly_batch(mode_key, anom_batches[mode_key])
+            if term_batches[mode_key]:
+                self._flush_terminal_batch(mode_key, term_batches[mode_key])
+
+        if self.active_mode in line_dirty_modes:
+            cur_ws = self._ws(self.active_mode)
+            self.line_count_lbl.configure(text=f"{cur_ws.visible_count} / {len(cur_ws.log_entries)} 行")
+
+        for dirty_mode in watch_dirty_modes:
+            self._refresh_watch_table(mode=dirty_mode)
 
     def _drain_events(self) -> None:
-        self._drain_pending_events_sync(max_batch=400)
-        self._drain_after_id = self.root.after(40, self._drain_events)
+        self._drain_pending_events_sync(max_batch=800, max_duration_sec=0.022)
+        delay_ms = 15 if not self.event_queue.empty() else 40
+        self._drain_after_id = self.root.after(delay_ms, self._drain_events)
 
-    def _handle_log_line(self, stream: str, raw_text: str, force_anomaly: str = "") -> bool:
+    def _entry_text_tag(self, entry: LogEntry) -> str:
+        if entry.is_anomaly:
+            return "anomaly"
+        if entry.stream == "system":
+            return "system"
+        if entry.stream == "tx":
+            return "tx"
+        if entry.matched_watches:
+            return "watch"
+        if entry.stream == "stderr":
+            return "stderr"
+        return "stdout"
+
+    def _handle_log_line(
+        self,
+        stream: str,
+        raw_text: str,
+        force_anomaly: str = "",
+        mode: Optional[str] = None,
+        term_batch: Optional[list[tuple[LogEntry, str]]] = None,
+        anom_batch: Optional[list[LogEntry]] = None,
+    ) -> bool:
+        target_mode = mode or self.active_mode
+        ws = self._ws(target_mode)
         clean_text = strip_ansi(raw_text)
         ts = now_timestamp()
-        line_no = self.next_line_no
-        self.next_line_no += 1
+        line_no = ws.next_line_no
+        ws.next_line_no += 1
 
         if force_anomaly:
             is_anom, anom_rule = True, force_anomaly
-        elif stream == "system":
+        elif stream in ("system", "tx"):
             is_anom, anom_rule = False, ""
         else:
-            is_anom, anom_rule = self.anomaly_detector.check(clean_text, stream)
+            is_anom, anom_rule = ws.anomaly_detector.check(clean_text, stream)
 
         matched_watches: list[str] = []
-        if stream != "system":
-            for w in self.watch_rules:
+        if stream not in ("system", "tx"):
+            for w in ws.watch_rules:
                 if w.process_line(clean_text, line_no):
                     matched_watches.append(w.name)
 
             prog = parse_progress(clean_text)
             if prog is not None:
                 cur, total, pct = prog
-                self.current_run_pct = pct
-                if cur is not None and total is not None:
-                    if self.repeat_count > 1:
-                        self.progress_detail = f"轮次 {self.current_run_idx}/{self.repeat_count} · 进度 {cur}/{total}"
+                ws.current_run_pct = pct
+                if target_mode == "script":
+                    if cur is not None and total is not None:
+                        if self.repeat_count > 1:
+                            ws.progress_detail = f"轮次 {self.current_run_idx}/{self.repeat_count} · 进度 {cur}/{total}"
+                        else:
+                            ws.progress_detail = f"执行进度 {cur} / {total}"
                     else:
-                        self.progress_detail = f"执行进度 {cur} / {total}"
+                        ws.progress_detail = f"轮次 {self.current_run_idx}/{self.repeat_count} · {pct:.1f}%"
+                    self._recompute_overall_progress(mode="script")
                 else:
-                    self.progress_detail = f"轮次 {self.current_run_idx}/{self.repeat_count} · {pct:.1f}%"
-                self._recompute_overall_progress()
+                    ws.overall_pct = max(0.0, min(100.0, pct))
+                    if cur is not None and total is not None:
+                        ws.progress_detail = f"串口进度 {cur} / {total}"
+                    else:
+                        ws.progress_detail = f"串口进度 {pct:.1f}%"
 
         entry = LogEntry(
             line_no=line_no,
@@ -1563,62 +3042,92 @@ class StressTerminalApp:
             matched_watches=matched_watches,
         )
 
-        self.log_entries.append(entry)
-        if len(self.log_entries) > self.max_log_entries:
-            drop = len(self.log_entries) - self.max_log_entries
-            del self.log_entries[:drop]
+        ws.log_entries.append(entry)
+        if len(ws.log_entries) > self.max_log_entries:
+            drop = len(ws.log_entries) - self.max_log_entries
+            del ws.log_entries[:drop]
 
         if is_anom:
-            self.anomaly_entries.append(entry)
-            self._append_anomaly_widget(entry)
+            ws.anomaly_entries.append(entry)
+            if anom_batch is not None:
+                anom_batch.append(entry)
+            else:
+                self._append_anomaly_widget(entry, mode=target_mode)
 
-        if self.filter_config.matches(entry):
-            self._append_terminal_widget(entry)
-            self.visible_count += 1
+        if ws.filter_config.matches(entry):
+            tag = self._entry_text_tag(entry)
+            ws.visible_count += 1
+            if term_batch is not None:
+                term_batch.append((entry, tag))
+            else:
+                self._append_terminal_widget(entry, mode=target_mode)
 
-        self.line_count_lbl.configure(text=f"{self.visible_count} / {len(self.log_entries)} 行")
+        if term_batch is None and target_mode == self.active_mode:
+            self.line_count_lbl.configure(text=f"{ws.visible_count} / {len(ws.log_entries)} 行")
         return bool(matched_watches)
 
-    def _append_terminal_widget(self, entry: LogEntry) -> None:
-        self.term_text.configure(state="normal")
-        start_idx = self.term_text.index("end-1c")
-        row_num = int(start_idx.split(".")[0])
-        self.line_to_text_row[entry.line_no] = row_num
+    def _flush_terminal_batch(self, mode: str, items: list[tuple[LogEntry, str]]) -> None:
+        ws = self._ws(mode)
+        t_widget = ws.term_text
+        assert t_widget is not None
+        t_widget.configure(state="normal")
+        row_num = int(t_widget.index("end-1c").split(".")[0])
+        for entry, tag in items:
+            ws.line_to_text_row[entry.line_no] = row_num
+            prefix = f"[{entry.timestamp}] #{entry.line_no:<5d} "
+            t_widget.insert("end", prefix, ("ts",), entry.text + "\n", (tag,))
+            row_num += 1 + entry.text.count("\n")
 
-        prefix = f"[{entry.timestamp}] #{entry.line_no:<5d} "
-        self.term_text.insert("end", prefix, ("ts",))
+        if row_num > self.max_log_entries + 1000:
+            excess = row_num - self.max_log_entries
+            t_widget.delete("1.0", f"{excess + 1}.0")
+            ws.line_to_text_row = {
+                ln: r - excess for ln, r in ws.line_to_text_row.items() if r > excess
+            }
 
-        if entry.is_anomaly:
-            tag = "anomaly"
-        elif entry.stream == "system":
-            tag = "system"
-        elif entry.matched_watches:
-            tag = "watch"
-        elif entry.stream == "stderr":
-            tag = "stderr"
+        if ws.autoscroll:
+            if mode == self.active_mode:
+                t_widget.see("end")
+            else:
+                ws.pending_scroll_end = True
+        t_widget.configure(state="disabled")
+
+    def _flush_anomaly_batch(self, mode: str, items: list[LogEntry]) -> None:
+        ws = self._ws(mode)
+        a_widget = ws.anom_text
+        assert a_widget is not None
+        if mode == self.active_mode:
+            self.anom_title_lbl.configure(
+                text=f"异常自动保留 ({len(ws.anomaly_entries)})",
+                fg=COLORS["red"] if len(ws.anomaly_entries) > 0 else COLORS["text"],
+            )
+        a_widget.configure(state="normal")
+        anom_row = int(a_widget.index("end-1c").split(".")[0])
+        for entry in items:
+            ws.anomaly_line_map[anom_row] = entry.line_no
+            a_widget.insert(
+                "end",
+                f"[{entry.timestamp}] #{entry.line_no} ",
+                ("anom_meta",),
+                f" {entry.anomaly_rule} ",
+                ("anom_rule",),
+                f" {entry.text}\n",
+                ("anom_line",),
+            )
+            anom_row += 1 + entry.text.count("\n")
+        if mode == self.active_mode:
+            a_widget.see("end")
         else:
-            tag = "stdout"
+            ws.pending_scroll_end = True
+        a_widget.configure(state="disabled")
 
-        self.term_text.insert("end", entry.text + "\n", (tag,))
-        if self.autoscroll_var.get():
-            self.term_text.see("end")
-        self.term_text.configure(state="disabled")
+    def _append_terminal_widget(self, entry: LogEntry, mode: Optional[str] = None) -> None:
+        target_mode = mode or self.active_mode
+        self._flush_terminal_batch(target_mode, [(entry, self._entry_text_tag(entry))])
 
-    def _append_anomaly_widget(self, entry: LogEntry) -> None:
-        self.anom_title_lbl.configure(
-            text=f"异常自动保留 ({len(self.anomaly_entries)})",
-            fg=COLORS["red"] if len(self.anomaly_entries) > 0 else COLORS["text"],
-        )
-        self.anom_text.configure(state="normal")
-        start_idx = self.anom_text.index("end-1c")
-        anom_row = int(start_idx.split(".")[0])
-        self.anomaly_line_map[anom_row] = entry.line_no
-
-        self.anom_text.insert("end", f"[{entry.timestamp}] #{entry.line_no} ", ("anom_meta",))
-        self.anom_text.insert("end", f" {entry.anomaly_rule} ", ("anom_rule",))
-        self.anom_text.insert("end", f" {entry.text}\n", ("anom_line",))
-        self.anom_text.see("end")
-        self.anom_text.configure(state="disabled")
+    def _append_anomaly_widget(self, entry: LogEntry, mode: Optional[str] = None) -> None:
+        target_mode = mode or self.active_mode
+        self._flush_anomaly_batch(target_mode, [entry])
 
     def _on_anomaly_click(self, _event) -> None:
         idx = self.anom_text.index("current")
@@ -1650,52 +3159,69 @@ class StressTerminalApp:
     # Filtering
     # ------------------------------------------------------------------ #
     def _schedule_refilter(self) -> None:
+        if self._suppress_filter_trace:
+            return
         if self._filter_after_id is not None:
             self.root.after_cancel(self._filter_after_id)
         self._filter_after_id = self.root.after(180, self._apply_filter_now)
 
-    def _apply_filter_now(self) -> None:
-        self._filter_after_id = None
-        self._sync_quick_mode_styles()
-        self.filter_config.include_text = self.filter_inc_var.get().strip()
-        self.filter_config.exclude_text = self.filter_exc_var.get().strip()
-        self.filter_config.is_regex = self.filter_regex_var.get()
-        self.filter_config.ignore_case = self.filter_icase_var.get()
-        self.filter_config.quick_mode = self.quick_mode_var.get()
+    def _apply_filter_now(self, mode: Optional[str] = None) -> None:
+        if self._filter_after_id is not None:
+            try:
+                self.root.after_cancel(self._filter_after_id)
+            except Exception:
+                pass
+            self._filter_after_id = None
+        target_mode = mode or self.active_mode
+        ws = self._ws(target_mode)
+        if target_mode == self.active_mode:
+            self._sync_quick_mode_styles()
+            ws.filter_config.include_text = self.filter_inc_var.get().strip()
+            ws.filter_config.exclude_text = self.filter_exc_var.get().strip()
+            ws.filter_config.is_regex = self.filter_regex_var.get()
+            ws.filter_config.ignore_case = self.filter_icase_var.get()
+            ws.filter_config.quick_mode = self.quick_mode_var.get()
+            ws.autoscroll = self.autoscroll_var.get()
 
-        err = self.filter_config.compile()
-        self.filter_err_lbl.configure(text=err)
+        err = ws.filter_config.compile()
+        if target_mode == self.active_mode:
+            self.filter_err_lbl.configure(text=err)
         if err:
             return
 
-        self.term_text.configure(state="normal")
-        self.term_text.delete("1.0", "end")
-        self.line_to_text_row.clear()
-        self.visible_count = 0
+        t_widget = ws.term_text
+        assert t_widget is not None
+        t_widget.configure(state="normal")
+        t_widget.delete("1.0", "end")
+        ws.line_to_text_row.clear()
+        ws.visible_count = 0
 
-        for entry in self.log_entries:
-            if self.filter_config.matches(entry):
-                row_num = int(self.term_text.index("end-1c").split(".")[0])
-                self.line_to_text_row[entry.line_no] = row_num
+        for entry in ws.log_entries:
+            if ws.filter_config.matches(entry):
+                row_num = int(t_widget.index("end-1c").split(".")[0])
+                ws.line_to_text_row[entry.line_no] = row_num
                 prefix = f"[{entry.timestamp}] #{entry.line_no:<5d} "
-                self.term_text.insert("end", prefix, ("ts",))
+                t_widget.insert("end", prefix, ("ts",))
                 if entry.is_anomaly:
                     tag = "anomaly"
                 elif entry.stream == "system":
                     tag = "system"
+                elif entry.stream == "tx":
+                    tag = "tx"
                 elif entry.matched_watches:
                     tag = "watch"
                 elif entry.stream == "stderr":
                     tag = "stderr"
                 else:
                     tag = "stdout"
-                self.term_text.insert("end", entry.text + "\n", (tag,))
-                self.visible_count += 1
+                t_widget.insert("end", entry.text + "\n", (tag,))
+                ws.visible_count += 1
 
-        if self.autoscroll_var.get():
-            self.term_text.see("end")
-        self.term_text.configure(state="disabled")
-        self.line_count_lbl.configure(text=f"{self.visible_count} / {len(self.log_entries)} 行")
+        if ws.autoscroll:
+            t_widget.see("end")
+        t_widget.configure(state="disabled")
+        if target_mode == self.active_mode:
+            self.line_count_lbl.configure(text=f"{ws.visible_count} / {len(ws.log_entries)} 行")
 
     def clear_logs(self) -> None:
         self.log_entries.clear()
@@ -1733,7 +3259,7 @@ class StressTerminalApp:
             return
 
         for entry in self.log_entries:
-            if entry.stream != "system" and rule.process_line(entry.text, entry.line_no):
+            if entry.stream not in ("system", "tx") and rule.process_line(entry.text, entry.line_no):
                 if rule.name not in entry.matched_watches:
                     entry.matched_watches.append(rule.name)
 
@@ -1743,10 +3269,13 @@ class StressTerminalApp:
         self.watch_thresh_var.set("")
         self._refresh_watch_table()
 
-    def _refresh_watch_table(self) -> None:
-        selected = set(self.watch_tree.selection())
-        self.watch_tree.delete(*self.watch_tree.get_children())
-        for idx, w in enumerate(self.watch_rules):
+    def _refresh_watch_table(self, mode: Optional[str] = None) -> None:
+        ws = self._ws(mode)
+        tree = ws.watch_tree
+        assert tree is not None
+        selected = set(tree.selection())
+        tree.delete(*tree.get_children())
+        for idx, w in enumerate(ws.watch_rules):
             if w.min_val is not None and w.max_val is not None and w.avg_val is not None:
                 stats_str = f"{w.min_val:g} / {w.max_val:g} / {w.avg_val:.1f}"
             else:
@@ -1763,7 +3292,7 @@ class StressTerminalApp:
                 tags = ()
 
             iid = str(idx)
-            self.watch_tree.insert(
+            tree.insert(
                 "",
                 "end",
                 iid=iid,
@@ -1771,7 +3300,7 @@ class StressTerminalApp:
                 tags=tags,
             )
             if iid in selected:
-                self.watch_tree.selection_add(iid)
+                tree.selection_add(iid)
 
     def _delete_watch_selected(self) -> None:
         sel = self.watch_tree.selection()
@@ -1841,75 +3370,132 @@ class StressTerminalApp:
     # ------------------------------------------------------------------ #
     # Progress & Timer (Bottom-Right Corner)
     # ------------------------------------------------------------------ #
-    def _recompute_overall_progress(self) -> None:
-        if self.repeat_count <= 1:
-            self.overall_pct = max(0.0, min(100.0, self.current_run_pct))
+    def _recompute_overall_progress(self, mode: Optional[str] = None) -> None:
+        ws = self._ws(mode or "script")
+        if ws.mode != "script" or self.repeat_count <= 1:
+            ws.overall_pct = max(0.0, min(100.0, ws.current_run_pct))
         else:
             completed_runs = max(0, self.current_run_idx - 1)
-            self.overall_pct = max(
+            ws.overall_pct = max(
                 0.0,
-                min(100.0, ((completed_runs + self.current_run_pct / 100.0) / self.repeat_count) * 100.0),
+                min(100.0, ((completed_runs + ws.current_run_pct / 100.0) / self.repeat_count) * 100.0),
             )
 
     def _tick_status_clock(self) -> None:
-        if self.run_start_monotonic is not None:
-            elapsed = self.base_elapsed + (time.monotonic() - self.run_start_monotonic)
-        else:
-            elapsed = self.last_elapsed
-
-        self.timer_lbl.configure(text=format_duration(elapsed))
-
-        if self.run_status == "running":
-            if len(self.anomaly_entries) > 0:
-                self.status_badge_lbl.configure(text=f"● 运行中 · 异常 {len(self.anomaly_entries)}", fg=COLORS["amber"])
+        if self.active_mode == "serial":
+            elapsed = (
+                time.monotonic() - self.serial_connected_since
+                if self.serial_connected_since is not None
+                else self.serial_last_elapsed
+            )
+            timer_txt = format_duration(elapsed)
+            if self.serial_runner.is_connected:
+                if self.serial_runner.display_paused:
+                    badge_txt, badge_fg = "⏸ 串口显示已暂停", COLORS["amber"]
+                elif self.command_scheduler.is_running:
+                    badge_txt = f"● 串口定时发送中 ({self.command_scheduler.total_sent})"
+                    badge_fg = COLORS["amber"] if len(self.anomaly_entries) > 0 else COLORS["green"]
+                elif len(self.anomaly_entries) > 0:
+                    badge_txt, badge_fg = f"● 串口已连接 · 异常 {len(self.anomaly_entries)}", COLORS["amber"]
+                else:
+                    badge_txt, badge_fg = "● 串口已连接", COLORS["green"]
+                rx_s = _format_bytes(self.serial_runner.rx_bytes)
+                tx_s = _format_bytes(self.serial_runner.tx_bytes)
+                detail_txt = f"{self.serial_status_detail} · RX {rx_s} / TX {tx_s}"
             else:
-                self.status_badge_lbl.configure(text="● 运行中", fg=COLORS["green"])
-        elif self.run_status == "paused":
-            self.status_badge_lbl.configure(text="⏸ 已暂停 · 进度已保留", fg=COLORS["amber"])
-        elif self.run_status == "error":
-            self.status_badge_lbl.configure(text="● 异常结束", fg=COLORS["red"])
-        elif self.run_status == "stopped":
-            self.status_badge_lbl.configure(text="● 已停止", fg=COLORS["amber"])
-        elif self.run_status == "done":
-            self.status_badge_lbl.configure(text="● 执行完成", fg=COLORS["green"])
+                badge_txt, badge_fg = "● 串口未连接", COLORS["text_secondary"]
+                detail_txt = self.serial_status_detail
+
+            pct = self.overall_pct
+            pct_txt = f"{pct:.1f}%"
+            pct_fg = COLORS["green"] if pct >= 100.0 else COLORS["accent"]
+            if self.serial_runner.is_connected and 0.5 < pct < 100.0 and elapsed > 0.5:
+                eta_sec = elapsed * (100.0 - pct) / pct
+                eta_txt = f"ETA ~{format_duration(eta_sec)[:-2]}"
+            elif pct >= 100.0:
+                eta_txt = "ETA 00:00:00"
+            else:
+                eta_txt = "ETA --:--:--"
+            is_active = self.serial_runner.is_connected
         else:
-            self.status_badge_lbl.configure(text="● 空闲就绪", fg=COLORS["text_secondary"])
+            elapsed = (
+                self.base_elapsed + (time.monotonic() - self.run_start_monotonic)
+                if self.run_start_monotonic is not None
+                else self.last_elapsed
+            )
+            timer_txt = format_duration(elapsed)
+            if self.run_status == "running":
+                if len(self.anomaly_entries) > 0:
+                    badge_txt, badge_fg = f"● 运行中 · 异常 {len(self.anomaly_entries)}", COLORS["amber"]
+                else:
+                    badge_txt, badge_fg = "● 运行中", COLORS["green"]
+            elif self.run_status == "paused":
+                badge_txt, badge_fg = "⏸ 已暂停 · 进度已保留", COLORS["amber"]
+            elif self.run_status == "error":
+                badge_txt, badge_fg = "● 异常结束", COLORS["red"]
+            elif self.run_status == "stopped":
+                badge_txt, badge_fg = "● 已停止", COLORS["amber"]
+            elif self.run_status == "done":
+                badge_txt, badge_fg = "● 执行完成", COLORS["green"]
+            else:
+                badge_txt, badge_fg = "● 空闲就绪", COLORS["text_secondary"]
 
-        self.prog_pct_lbl.configure(
-            text=f"{self.overall_pct:.1f}%",
-            fg=COLORS["green"] if self.overall_pct >= 100.0 and self.run_status == "done" else COLORS["accent"],
-        )
-        self.prog_detail_lbl.configure(text=self.progress_detail)
+            pct = self.overall_pct
+            pct_txt = f"{pct:.1f}%"
+            pct_fg = COLORS["green"] if pct >= 100.0 and self.run_status == "done" else COLORS["accent"]
+            detail_txt = self.progress_detail
+            if self.run_status == "running" and 0.5 < pct < 100.0 and elapsed > 0.5:
+                eta_sec = elapsed * (100.0 - pct) / pct
+                eta_txt = f"ETA ~{format_duration(eta_sec)[:-2]}"
+            elif pct >= 100.0:
+                eta_txt = "ETA 00:00:00"
+            else:
+                eta_txt = "ETA --:--:--"
+            is_active = self.run_status == "running"
 
-        if self.run_status == "running" and 0.5 < self.overall_pct < 100.0 and elapsed > 0.5:
-            eta_sec = elapsed * (100.0 - self.overall_pct) / self.overall_pct
-            self.eta_lbl.configure(text=f"ETA ~{format_duration(eta_sec)[:-2]}")
-        elif self.overall_pct >= 100.0:
-            self.eta_lbl.configure(text="ETA 00:00:00")
-        else:
-            self.eta_lbl.configure(text="ETA --:--:--")
+        clock_state = (timer_txt, badge_txt, badge_fg, pct_txt, pct_fg, detail_txt, eta_txt)
+        if clock_state != self._last_clock_state:
+            self._last_clock_state = clock_state
+            self.timer_lbl.configure(text=timer_txt)
+            self.status_badge_lbl.configure(text=badge_txt, fg=badge_fg)
+            self.prog_pct_lbl.configure(text=pct_txt, fg=pct_fg)
+            self.prog_detail_lbl.configure(text=detail_txt)
+            self.eta_lbl.configure(text=eta_txt)
+            if self.active_mode == "serial" and self.serial_runner.is_connected:
+                self._update_serial_stats_label()
 
-        self._pulse_phase = (self._pulse_phase + 1) % 20
+        if is_active and pct == 0.0:
+            self._pulse_phase = (self._pulse_phase + 1) % 20
         self._redraw_progress_bar()
         self._clock_after_id = self.root.after(100, self._tick_status_clock)
 
-    def _redraw_progress_bar(self) -> None:
+    def _redraw_progress_bar(self, force: bool = False) -> None:
         c = self.prog_canvas
         w = max(10, c.winfo_width())
         h = max(10, c.winfo_height())
-        c.delete("all")
-
-        c.create_rectangle(0, 0, w, h, fill=COLORS["input_bg"], outline="")
-
         pct = max(0.0, min(100.0, self.overall_pct))
-        if self.run_status == "error":
+        is_active = (
+            self.serial_runner.is_connected
+            if self.active_mode == "serial"
+            else self.run_status == "running"
+        )
+        if self.active_mode == "script" and self.run_status == "error":
             fill_color = COLORS["red"]
-        elif pct >= 100.0 and self.run_status == "done":
+        elif pct >= 100.0 and (self.active_mode == "serial" or self.run_status == "done"):
             fill_color = COLORS["green"]
         else:
             fill_color = COLORS["accent"]
 
-        if self.run_status == "running" and pct == 0.0:
+        pulse_key = self._pulse_phase if (is_active and pct == 0.0) else -1
+        bar_state = (w, h, round(pct, 2), is_active, fill_color, pulse_key)
+        if not force and bar_state == self._last_prog_bar_state:
+            return
+        self._last_prog_bar_state = bar_state
+
+        c.delete("all")
+        c.create_rectangle(0, 0, w, h, fill=COLORS["input_bg"], outline="")
+
+        if is_active and pct == 0.0:
             seg_w = max(40, int(w * 0.22))
             x0 = int((w - seg_w) * (self._pulse_phase / 19.0))
             c.create_rectangle(x0, 1, x0 + seg_w, h - 1, fill=COLORS["accent"], outline="")
@@ -1936,27 +3522,70 @@ class StressTerminalApp:
         self.github_url = github_url
 
     def _open_anomaly_rules(self) -> None:
+        ws = self._ws()
         AnomalyRulesDialog(
             self.root,
-            self.anomaly_detector.rules,
-            on_save=lambda new_rules: self.anomaly_detector.set_rules(new_rules),
+            ws.anomaly_detector.rules,
+            on_save=lambda new_rules: ws.anomaly_detector.set_rules(new_rules),
+            mode_label="脚本压测" if self.active_mode == "script" else "串口终端",
         )
 
     def _build_config_dict(self) -> dict:
+        ws_script = self._ws("script")
+        ws_serial = self._ws("serial")
+        # Ensure active workspace filter_config is up-to-date
+        cur_ws = self._ws()
+        cur_ws.filter_config.include_text = self.filter_inc_var.get().strip()
+        cur_ws.filter_config.exclude_text = self.filter_exc_var.get().strip()
+        cur_ws.filter_config.is_regex = self.filter_regex_var.get()
+        cur_ws.filter_config.ignore_case = self.filter_icase_var.get()
+        cur_ws.filter_config.quick_mode = self.quick_mode_var.get()
         return {
+            "version": __version__,
+            "active_mode": self.active_mode,
             "command": self.cmd_var.get(),
             "cwd": self.cwd_var.get(),
             "repeat": self.repeat_var.get(),
             "auto_pause_on_exit": self.auto_pause_on_exit,
             "max_log_entries": self.max_log_entries,
             "github_url": self.github_url,
-            "anomaly_rules": [r.to_dict() for r in self.anomaly_detector.rules],
-            "watch_rules": [w.to_dict() for w in self.watch_rules],
+            "anomaly_rules": [r.to_dict() for r in ws_script.anomaly_detector.rules],
+            "watch_rules": [w.to_dict() for w in ws_script.watch_rules],
             "filter": {
-                "include": self.filter_inc_var.get(),
-                "exclude": self.filter_exc_var.get(),
-                "is_regex": self.filter_regex_var.get(),
-                "ignore_case": self.filter_icase_var.get(),
+                "include": ws_script.filter_config.include_text,
+                "exclude": ws_script.filter_config.exclude_text,
+                "is_regex": ws_script.filter_config.is_regex,
+                "ignore_case": ws_script.filter_config.ignore_case,
+            },
+            "serial": {
+                "port": extract_port_device(self.serial_port_var.get()),
+                "baudrate": self.serial_baud_var.get(),
+                "bytesize": self.serial_bytesize_var.get(),
+                "parity": self.serial_parity_var.get(),
+                "stopbits": self.serial_stopbits_var.get(),
+                "flow_control": self.serial_flow_var.get(),
+                "encoding": self.serial_enc_var.get(),
+                "hex_display": self.serial_hex_display_var.get(),
+                "show_tx": self.serial_show_tx_var.get(),
+                "dtr": self.serial_dtr_var.get(),
+                "rts": self.serial_rts_var.get(),
+                "tx_text": self.serial_tx_var.get(),
+                "tx_hex": self.serial_tx_hex_var.get(),
+                "tx_ending": self.serial_ending_var.get(),
+                "timer_ms": self.serial_timer_ms_var.get(),
+                "timer_count": self.serial_timer_count_var.get(),
+                "sched_mode": self.sched_mode_var.get(),
+                "sched_rounds": self.sched_rounds_var.get(),
+                "sched_immediate": self.sched_immediate_var.get(),
+                "scheduled_commands": [item.to_dict() for item in self.scheduled_commands],
+                "anomaly_rules": [r.to_dict() for r in ws_serial.anomaly_detector.rules],
+                "watch_rules": [w.to_dict() for w in ws_serial.watch_rules],
+                "filter": {
+                    "include": ws_serial.filter_config.include_text,
+                    "exclude": ws_serial.filter_config.exclude_text,
+                    "is_regex": ws_serial.filter_config.is_regex,
+                    "ignore_case": ws_serial.filter_config.ignore_case,
+                },
             },
         }
 
@@ -1973,56 +3602,128 @@ class StressTerminalApp:
             json.dump(self._build_config_dict(), f, ensure_ascii=False, indent=2)
         self._append_system_line(f"配置已保存到: {path}")
 
-    def _load_config_silent(self) -> None:
-        if not self.config_path:
-            self.watch_rules = [
-                WatchRule(name="延迟(ms)", pattern="latency", is_regex=False, threshold=">150"),
-                WatchRule(name="QPS", pattern="qps", is_regex=False, threshold=""),
-                WatchRule(name="温度(C)", pattern="temp", is_regex=False, threshold=">85"),
-            ]
-            for w in self.watch_rules:
-                w.compile()
-            self._refresh_watch_table()
-            return
-
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if data.get("command"):
-                    self.cmd_var.set(data["command"])
-                if data.get("cwd"):
-                    self.cwd_var.set(data["cwd"])
-                if data.get("repeat"):
-                    self.repeat_var.set(str(data["repeat"]))
-                if "auto_pause_on_exit" in data:
-                    self.auto_pause_on_exit = bool(data["auto_pause_on_exit"])
-                if data.get("max_log_entries"):
-                    try:
-                        self.max_log_entries = max(1000, int(data["max_log_entries"]))
-                    except (TypeError, ValueError):
-                        pass
-                if data.get("github_url"):
-                    self.github_url = str(data["github_url"])
-                if isinstance(data.get("anomaly_rules"), list):
-                    self.anomaly_detector.set_rules([AnomalyRule.from_dict(x) for x in data["anomaly_rules"]])
-                if isinstance(data.get("watch_rules"), list):
-                    self.watch_rules = [WatchRule.from_dict(x) for x in data["watch_rules"]]
-                    for w in self.watch_rules:
-                        w.compile()
-                    self._refresh_watch_table()
-                return
-            except Exception:
-                pass
-
-        self.watch_rules = [
+    def _init_default_watches(self) -> None:
+        ws_script = self._ws("script")
+        ws_script.watch_rules = [
             WatchRule(name="延迟(ms)", pattern="latency", is_regex=False, threshold=">150"),
             WatchRule(name="QPS", pattern="qps", is_regex=False, threshold=""),
             WatchRule(name="温度(C)", pattern="temp", is_regex=False, threshold=">85"),
         ]
-        for w in self.watch_rules:
+        for w in ws_script.watch_rules:
             w.compile()
-        self._refresh_watch_table()
+        self._refresh_watch_table(mode="script")
+
+        ws_serial = self._ws("serial")
+        ws_serial.watch_rules = [
+            WatchRule(name="温度(C)", pattern="temp", is_regex=False, threshold=">85"),
+            WatchRule(name="电压(mV)", pattern="volt", is_regex=False, threshold=""),
+            WatchRule(name="RSSI", pattern="rssi", is_regex=False, threshold=""),
+        ]
+        for w in ws_serial.watch_rules:
+            w.compile()
+        self._refresh_watch_table(mode="serial")
+
+    def _load_config_silent(self) -> None:
+        self._init_default_watches()
+        if not self.config_path or not os.path.exists(self.config_path):
+            return
+
+        ws_script = self._ws("script")
+        ws_serial = self._ws("serial")
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("command"):
+                self.cmd_var.set(data["command"])
+            if data.get("cwd"):
+                self.cwd_var.set(data["cwd"])
+            if data.get("repeat"):
+                self.repeat_var.set(str(data["repeat"]))
+            if "auto_pause_on_exit" in data:
+                self.auto_pause_on_exit = bool(data["auto_pause_on_exit"])
+            if data.get("max_log_entries"):
+                try:
+                    self.max_log_entries = max(1000, int(data["max_log_entries"]))
+                except (TypeError, ValueError):
+                    pass
+            if data.get("github_url"):
+                self.github_url = str(data["github_url"])
+            if isinstance(data.get("anomaly_rules"), list):
+                ws_script.anomaly_detector.set_rules([AnomalyRule.from_dict(x) for x in data["anomaly_rules"]])
+            if isinstance(data.get("watch_rules"), list):
+                ws_script.watch_rules = [WatchRule.from_dict(x) for x in data["watch_rules"]]
+                for w in ws_script.watch_rules:
+                    w.compile()
+                self._refresh_watch_table(mode="script")
+            flt_data = data.get("filter")
+            if isinstance(flt_data, dict):
+                ws_script.filter_config.include_text = str(flt_data.get("include", ""))
+                ws_script.filter_config.exclude_text = str(flt_data.get("exclude", ""))
+                ws_script.filter_config.is_regex = bool(flt_data.get("is_regex", False))
+                ws_script.filter_config.ignore_case = bool(flt_data.get("ignore_case", True))
+
+            if data.get("active_mode") in ("script", "serial"):
+                self.active_mode = str(data["active_mode"])
+            serial_data = data.get("serial")
+            if isinstance(serial_data, dict):
+                if serial_data.get("port"):
+                    self.serial_port_var.set(str(serial_data["port"]))
+                if serial_data.get("baudrate"):
+                    self.serial_baud_var.set(str(serial_data["baudrate"]))
+                if serial_data.get("bytesize"):
+                    self.serial_bytesize_var.set(str(serial_data["bytesize"]))
+                if serial_data.get("parity"):
+                    self.serial_parity_var.set(str(serial_data["parity"]))
+                if serial_data.get("stopbits"):
+                    self.serial_stopbits_var.set(str(serial_data["stopbits"]))
+                if serial_data.get("flow_control"):
+                    self.serial_flow_var.set(str(serial_data["flow_control"]))
+                if serial_data.get("encoding"):
+                    self.serial_enc_var.set(str(serial_data["encoding"]).upper())
+                if "hex_display" in serial_data:
+                    self.serial_hex_display_var.set(bool(serial_data["hex_display"]))
+                if "show_tx" in serial_data:
+                    self.serial_show_tx_var.set(bool(serial_data["show_tx"]))
+                if "dtr" in serial_data:
+                    self.serial_dtr_var.set(bool(serial_data["dtr"]))
+                if "rts" in serial_data:
+                    self.serial_rts_var.set(bool(serial_data["rts"]))
+                if "tx_text" in serial_data:
+                    self.serial_tx_var.set(str(serial_data["tx_text"]))
+                if "tx_hex" in serial_data:
+                    self.serial_tx_hex_var.set(bool(serial_data["tx_hex"]))
+                if serial_data.get("tx_ending") in ("\\r\\n", "\\n", "\\r", "无"):
+                    self.serial_ending_var.set(str(serial_data["tx_ending"]))
+                if serial_data.get("timer_ms"):
+                    self.serial_timer_ms_var.set(str(serial_data["timer_ms"]))
+                if serial_data.get("timer_count") is not None:
+                    self.serial_timer_count_var.set(str(serial_data["timer_count"]))
+                if serial_data.get("sched_mode") in ("independent", "sequential"):
+                    self.sched_mode_var.set(str(serial_data["sched_mode"]))
+                if serial_data.get("sched_rounds") is not None:
+                    self.sched_rounds_var.set(str(serial_data["sched_rounds"]))
+                if "sched_immediate" in serial_data:
+                    self.sched_immediate_var.set(bool(serial_data["sched_immediate"]))
+                if isinstance(serial_data.get("scheduled_commands"), list):
+                    self.scheduled_commands = [
+                        ScheduledCommand.from_dict(x) for x in serial_data["scheduled_commands"]
+                    ]
+                    self._refresh_sched_tree()
+                if isinstance(serial_data.get("anomaly_rules"), list):
+                    ws_serial.anomaly_detector.set_rules([AnomalyRule.from_dict(x) for x in serial_data["anomaly_rules"]])
+                if isinstance(serial_data.get("watch_rules"), list):
+                    ws_serial.watch_rules = [WatchRule.from_dict(x) for x in serial_data["watch_rules"]]
+                    for w in ws_serial.watch_rules:
+                        w.compile()
+                    self._refresh_watch_table(mode="serial")
+                s_flt = serial_data.get("filter")
+                if isinstance(s_flt, dict):
+                    ws_serial.filter_config.include_text = str(s_flt.get("include", ""))
+                    ws_serial.filter_config.exclude_text = str(s_flt.get("exclude", ""))
+                    ws_serial.filter_config.is_regex = bool(s_flt.get("is_regex", False))
+                    ws_serial.filter_config.ignore_case = bool(s_flt.get("ignore_case", True))
+        except Exception:
+            pass
 
     def _export_report(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -2033,16 +3734,27 @@ class StressTerminalApp:
         )
         if not path:
             return
-        elapsed = (
-            self.base_elapsed + (time.monotonic() - self.run_start_monotonic)
-            if self.run_start_monotonic is not None
-            else self.last_elapsed
-        )
+        if self.active_mode == "serial":
+            elapsed = (
+                time.monotonic() - self.serial_connected_since
+                if self.serial_connected_since is not None
+                else self.serial_last_elapsed
+            )
+            mode_line = f"模式: 串口终端 ({self.serial_status_detail} | RX={self.serial_runner.rx_bytes}B TX={self.serial_runner.tx_bytes}B)"
+            detail_line = self.serial_status_detail
+        else:
+            elapsed = (
+                self.base_elapsed + (time.monotonic() - self.run_start_monotonic)
+                if self.run_start_monotonic is not None
+                else self.last_elapsed
+            )
+            mode_line = f"模式: 脚本压测 | 命令: {self.cmd_var.get()}"
+            detail_line = self.progress_detail
         lines = [
-            "================ StressTerm 压测报告 ================",
-            f"命令: {self.cmd_var.get()}",
+            f"================ StressTerm V{__version__} 压测报告 ================",
+            mode_line,
             f"运行时间: {format_duration(elapsed)}",
-            f"执行进度: {self.overall_pct:.1f}% ({self.progress_detail})",
+            f"执行进度: {self.overall_pct:.1f}% ({detail_line})",
             f"总日志行数: {len(self.log_entries)} | 异常数: {len(self.anomaly_entries)}",
             "",
             "--- 词条监控汇总 ---",
@@ -2068,24 +3780,25 @@ class StressTerminalApp:
     def _save_session_checkpoint(self) -> None:
         if not self.session_path:
             return
+        ws_script = self._ws("script")
         payload = {
             "state": "paused",
             "command": self.cmd_var.get(),
             "cwd": self.cwd_var.get(),
             "repeat_count": self.repeat_count,
             "current_run_idx": self.current_run_idx,
-            "current_run_pct": self.current_run_pct,
-            "overall_pct": self.overall_pct,
-            "progress_detail": self.progress_detail,
+            "current_run_pct": ws_script.current_run_pct,
+            "overall_pct": ws_script.overall_pct,
+            "progress_detail": ws_script.progress_detail,
             "elapsed_sec": self.last_elapsed,
-            "next_line_no": self.next_line_no,
+            "next_line_no": ws_script.next_line_no,
             "runner_snapshot": self._paused_runner_snapshot,
             "watch_stats": [
                 {"pattern": w.pattern, "name": w.name, "stats": w.stats_to_dict()}
-                for w in self.watch_rules
+                for w in ws_script.watch_rules
             ],
-            "log_entries": [e.to_dict() for e in self.log_entries[-10000:]],
-            "anomaly_entries": [a.to_dict() for a in self.anomaly_entries],
+            "log_entries": [e.to_dict() for e in ws_script.log_entries[-10000:]],
+            "anomaly_entries": [a.to_dict() for a in ws_script.anomaly_entries],
         }
         try:
             with open(self.session_path, "w", encoding="utf-8") as f:
@@ -2121,6 +3834,7 @@ class StressTerminalApp:
         if data.get("state") != "paused":
             return
 
+        ws_script = self._ws("script")
         if data.get("command"):
             self.cmd_var.set(str(data["command"]))
         if data.get("cwd"):
@@ -2128,26 +3842,26 @@ class StressTerminalApp:
         self.repeat_count = max(1, int(data.get("repeat_count", 1)))
         self.repeat_var.set(str(self.repeat_count))
         self.current_run_idx = max(1, int(data.get("current_run_idx", 1)))
-        self.current_run_pct = float(data.get("current_run_pct", 0.0))
-        self.overall_pct = float(data.get("overall_pct", 0.0))
-        self.progress_detail = str(data.get("progress_detail", "恢复上次进度"))
+        ws_script.current_run_pct = float(data.get("current_run_pct", 0.0))
+        ws_script.overall_pct = float(data.get("overall_pct", 0.0))
+        ws_script.progress_detail = str(data.get("progress_detail", "恢复上次进度"))
         self.base_elapsed = float(data.get("elapsed_sec", 0.0))
         self.last_elapsed = self.base_elapsed
-        self.next_line_no = max(1, int(data.get("next_line_no", 1)))
+        ws_script.next_line_no = max(1, int(data.get("next_line_no", 1)))
 
         saved_stats = data.get("watch_stats", [])
-        for w in self.watch_rules:
+        for w in ws_script.watch_rules:
             for s in saved_stats:
                 if s.get("pattern") == w.pattern and s.get("name") == w.name:
                     w.load_stats_from_dict(s.get("stats", {}))
                     break
-        self._refresh_watch_table()
+        self._refresh_watch_table(mode="script")
 
-        self.log_entries = [LogEntry.from_dict(x) for x in data.get("log_entries", [])]
-        self.anomaly_entries = [LogEntry.from_dict(x) for x in data.get("anomaly_entries", [])]
-        self._apply_filter_now()
-        for a in self.anomaly_entries:
-            self._append_anomaly_widget(a)
+        ws_script.log_entries = [LogEntry.from_dict(x) for x in data.get("log_entries", [])]
+        ws_script.anomaly_entries = [LogEntry.from_dict(x) for x in data.get("anomaly_entries", [])]
+        self._apply_filter_now(mode="script")
+        for a in ws_script.anomaly_entries:
+            self._append_anomaly_widget(a, mode="script")
 
         snap = data.get("runner_snapshot")
         if snap and self.runner.resume_from_snapshot(snap):
@@ -2158,7 +3872,8 @@ class StressTerminalApp:
             _set_button_state(self.btn_pause, "normal")
             _set_button_state(self.btn_stop, "normal")
             self._append_system_line(
-                f"已自动继续上次暂停的进程（已用时 {format_duration(self.base_elapsed)}，当前进度 {self.overall_pct:.1f}%）。"
+                f"已自动继续上次暂停的进程（已用时 {format_duration(self.base_elapsed)}，当前进度 {ws_script.overall_pct:.1f}%）。",
+                mode="script",
             )
             self._clear_session_checkpoint()
         else:
@@ -2169,7 +3884,8 @@ class StressTerminalApp:
             _set_button_state(self.btn_pause, "disabled")
             _set_button_state(self.btn_stop, "disabled")
             self._append_system_line(
-                f"已恢复上次日志与进度 ({self.overall_pct:.1f}%)，原进程已结束，点击「▶ 运行 (F5)」可重新启动。"
+                f"已恢复上次日志与进度 ({ws_script.overall_pct:.1f}%)，原进程已结束，点击「▶ 运行 (F5)」可重新启动。",
+                mode="script",
             )
             self._clear_session_checkpoint()
 
@@ -2185,6 +3901,10 @@ class StressTerminalApp:
 
     def _on_close(self) -> None:
         self._cancel_scheduled_callbacks()
+        if self.command_scheduler.is_running:
+            self.command_scheduler.stop()
+        if self.serial_runner.is_connected:
+            self.serial_runner.close()
         if self.runner.is_running and self.auto_pause_on_exit:
             snap = self.runner.pause(detach=True)
             self._drain_pending_events_sync()
@@ -2212,8 +3932,21 @@ class StressTerminalApp:
         self.root.destroy()
 
 
-def run_app(initial_cmd: str = "", initial_cwd: str = "", autorun: bool = False) -> None:
+def run_app(
+    initial_cmd: str = "",
+    initial_cwd: str = "",
+    autorun: bool = False,
+    initial_mode: str = "",
+    initial_port: str = "",
+) -> None:
     _enable_hidpi()
     root = tk.Tk()
-    StressTerminalApp(root, initial_cmd=initial_cmd, initial_cwd=initial_cwd, autorun=autorun)
+    StressTerminalApp(
+        root,
+        initial_cmd=initial_cmd,
+        initial_cwd=initial_cwd,
+        autorun=autorun,
+        initial_mode=initial_mode,
+        initial_port=initial_port,
+    )
     root.mainloop()

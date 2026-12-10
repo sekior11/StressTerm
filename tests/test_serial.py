@@ -1,0 +1,415 @@
+"""Unit and UI integration tests for StressTerm serial terminal & scheduled command sender."""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import tempfile
+import threading
+import time
+import tkinter as tk
+import unittest
+
+from stressterm import __version__
+from stressterm.serial_utils import (
+    CommandScheduler,
+    ScheduledCommand,
+    SerialConfig,
+    SerialRunner,
+    encode_serial_payload,
+    extract_port_device,
+    format_hex_bytes,
+    parse_hex_bytes,
+)
+from stressterm.ui import StressTerminalApp
+
+
+class MockLoopbackTransport:
+    """Thread-safe mock serial transport for deterministic testing without hardware."""
+
+    def __init__(self, responder=None) -> None:
+        self._open = False
+        self._rx_queue: queue.Queue[bytes] = queue.Queue()
+        self._responder = responder
+        self.written_chunks: list[bytes] = []
+        self.dtr_history: list[bool] = []
+        self.rts_history: list[bool] = []
+        self.opened_config: SerialConfig | None = None
+        self.fail_on_read = False
+        self._lock = threading.Lock()
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    def open(self, config: SerialConfig) -> None:
+        self.opened_config = config
+        self._open = True
+        self.dtr_history.append(config.dtr)
+        self.rts_history.append(config.rts)
+
+    def close(self) -> None:
+        self._open = False
+
+    def feed_rx(self, data: bytes) -> None:
+        self._rx_queue.put(data)
+
+    def read(self, max_bytes: int = 4096) -> bytes:
+        if self.fail_on_read:
+            raise OSError("Device unplugged")
+        if not self._open:
+            return b""
+        try:
+            return self._rx_queue.get(timeout=0.02)[:max_bytes]
+        except queue.Empty:
+            return b""
+
+    def write(self, data: bytes) -> int:
+        if not self._open:
+            raise OSError("Port closed")
+        with self._lock:
+            self.written_chunks.append(data)
+        if self._responder is not None:
+            reply = self._responder(data)
+            if reply:
+                self.feed_rx(reply)
+        return len(data)
+
+    def set_dtr(self, enabled: bool) -> None:
+        self.dtr_history.append(enabled)
+
+    def set_rts(self, enabled: bool) -> None:
+        self.rts_history.append(enabled)
+
+
+class TestSerialHelpers(unittest.TestCase):
+    def test_version_is_1_0_1(self) -> None:
+        self.assertEqual(__version__, "1.0.1")
+
+    def test_hex_parse_and_format(self) -> None:
+        self.assertEqual(parse_hex_bytes("AA 55 01 0d"), b"\xaa\x55\x01\x0d")
+        self.assertEqual(parse_hex_bytes("0xAA, 0x00, FF"), b"\xaa\x00\xff")
+        self.assertEqual(format_hex_bytes(b"\xaa\x55\x0d"), "AA 55 0D")
+        with self.assertRaises(ValueError):
+            parse_hex_bytes("AA 5")
+        with self.assertRaises(ValueError):
+            parse_hex_bytes("GG 01")
+
+    def test_encode_payload_and_port_extract(self) -> None:
+        self.assertEqual(encode_serial_payload("AT", False, "\\r\\n"), b"AT\r\n")
+        self.assertEqual(encode_serial_payload("AT", False, "\\n"), b"AT\n")
+        self.assertEqual(encode_serial_payload("AT", False, "无"), b"AT")
+        self.assertEqual(encode_serial_payload("AA 55", True, "\\r\\n"), b"\xaa\x55")
+        self.assertEqual(extract_port_device("COM11 - USB-Enhanced-SERIAL CH343 (COM11)"), "COM11")
+        self.assertEqual(extract_port_device("com4"), "COM4")
+
+
+class TestSerialRunnerAndScheduler(unittest.TestCase):
+    def test_serial_runner_text_and_idle_flush(self) -> None:
+        ev_q: queue.Queue[dict] = queue.Queue()
+        transport = MockLoopbackTransport(
+            responder=lambda data: b"OK: " + data if b"PING" in data else b""
+        )
+        runner = SerialRunner(on_event=ev_q.put, transport_factory=lambda: transport)
+        cfg = SerialConfig(port="COM11", baudrate=115200)
+        runner.open(cfg, hex_display=False, show_tx=True)
+
+        self.assertTrue(runner.is_connected)
+        self.assertTrue(runner.send_bytes(b"PING\r\n", display_label="PING"))
+
+        # Also feed a partial line without \n to test idle flush
+        transport.feed_rx(b"uart:~$")
+
+        deadline = time.monotonic() + 2.0
+        lines: list[tuple[str, str]] = []
+        while time.monotonic() < deadline:
+            try:
+                ev = ev_q.get(timeout=0.05)
+                if ev["type"] == "line":
+                    lines.append((ev["stream"], ev["text"]))
+                    if any("uart:~$" in txt for _s, txt in lines):
+                        break
+            except queue.Empty:
+                pass
+
+        runner.close()
+        self.assertIn(("tx", "TX >> PING"), lines)
+        self.assertIn(("stdout", "OK: PING"), lines)
+        self.assertIn(("stdout", "uart:~$"), lines)
+        self.assertGreater(runner.rx_bytes, 0)
+        self.assertEqual(runner.tx_bytes, 6)
+
+    def test_serial_runner_hex_display_and_unplug(self) -> None:
+        ev_q: queue.Queue[dict] = queue.Queue()
+        transport = MockLoopbackTransport()
+        runner = SerialRunner(on_event=ev_q.put, transport_factory=lambda: transport)
+        runner.open(SerialConfig(port="COM5"), hex_display=True, show_tx=True)
+
+        transport.feed_rx(b"\xaa\x55\x01\x02")
+        time.sleep(0.16)
+        transport.fail_on_read = True
+
+        deadline = time.monotonic() + 2.0
+        events = []
+        while time.monotonic() < deadline:
+            try:
+                ev = ev_q.get(timeout=0.05)
+                events.append(ev)
+                if ev["type"] == "serial_closed":
+                    break
+            except queue.Empty:
+                pass
+
+        self.assertFalse(runner.is_connected)
+        lines = [e["text"] for e in events if e["type"] == "line"]
+        self.assertTrue(any("RX << AA 55 01 02" in x for x in lines))
+        self.assertTrue(any(e["type"] == "serial_closed" and e.get("unexpected") for e in events))
+
+    def test_command_scheduler_single_and_sequential(self) -> None:
+        sent_log: list[tuple[bytes, str]] = []
+        ev_q: queue.Queue[dict] = queue.Queue()
+
+        def send_cb(payload: bytes, label: str) -> bool:
+            sent_log.append((payload, label))
+            return True
+
+        sched = CommandScheduler(send_callback=send_cb, on_event=ev_q.put)
+        sched.start_single("AT+PING", is_hex=False, line_ending="\\r\\n", interval_ms=25, repeat_limit=3)
+
+        deadline = time.monotonic() + 2.0
+        while sched.is_running and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(sched.is_running)
+        self.assertEqual(len(sent_log), 3)
+        self.assertEqual(sent_log[0][0], b"AT+PING\r\n")
+
+        # Test sequential multi-command rounds
+        sent_log.clear()
+        tasks = [
+            ScheduledCommand(name="A", command="CMD_A", is_hex=False, line_ending="\\n", interval_ms=20),
+            ScheduledCommand(name="B", command="AA 55", is_hex=True, line_ending="无", interval_ms=20),
+            ScheduledCommand(name="SKIP", command="CMD_SKIP", enabled=False, interval_ms=20),
+        ]
+        sched.start_tasks(tasks=tasks, mode="sequential", seq_rounds=2, send_immediately=True)
+        deadline = time.monotonic() + 2.0
+        while sched.is_running and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(sched.is_running)
+        self.assertEqual([x[0] for x in sent_log], [b"CMD_A\n", b"\xaa\x55", b"CMD_A\n", b"\xaa\x55"])
+
+
+class TestSerialUiIntegration(unittest.TestCase):
+    def test_serial_mode_tx_rx_scheduled_send_and_config(self) -> None:
+        def responder(data: bytes) -> bytes:
+            txt = data.decode("utf-8", errors="ignore").strip()
+            if txt == "GET_TEMP":
+                return b"[1/2] temp=90.5\nERROR: sensor crc fail\n"
+            if txt == "TICK":
+                return b"ACK\n"
+            return b""
+
+        transport = MockLoopbackTransport(responder=responder)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "cfg.json")
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = StressTerminalApp(
+                    root,
+                    config_path=cfg_path,
+                    session_path=None,
+                    initial_mode="serial",
+                    initial_port="COM11",
+                    serial_transport_factory=lambda: transport,
+                )
+                self.assertEqual(app.active_mode, "serial")
+                app.open_serial()
+                self.assertTrue(app.serial_runner.is_connected)
+
+                # Manual send triggers anomaly + watch threshold alert
+                app.serial_tx_var.set("GET_TEMP")
+                app._send_serial_manual()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    app._drain_pending_events_sync()
+                    root.update()
+                    if len(app.anomaly_entries) >= 1:
+                        break
+                    time.sleep(0.02)
+
+                self.assertTrue(any(e.stream == "tx" and "TX >> GET_TEMP" in e.text for e in app.log_entries))
+                self.assertEqual(len(app.anomaly_entries), 1)
+                self.assertIn("sensor crc fail", app.anomaly_entries[0].text)
+                temp_watch = next(w for w in app.watch_rules if w.pattern == "temp")
+                self.assertTrue(temp_watch.alert_active)
+                self.assertEqual(temp_watch.latest_num, 90.5)
+
+                # Single-command timed send (3 times, 25ms)
+                app.serial_tx_var.set("TICK")
+                app.serial_timer_ms_var.set("25")
+                app.serial_timer_count_var.set("3")
+                app._toggle_single_timer()
+                deadline = time.monotonic() + 2.0
+                while app.command_scheduler.is_running and time.monotonic() < deadline:
+                    app._drain_pending_events_sync()
+                    root.update()
+                    time.sleep(0.02)
+                app._drain_pending_events_sync()
+                self.assertEqual(app.command_scheduler.total_sent, 3)
+
+                # Multi-command drawer add + toggle + config save
+                app._toggle_sched_drawer()
+                self.assertTrue(app._sched_drawer_visible)
+                app.sched_add_name_var.set("心跳")
+                app.sched_add_cmd_var.set("AT+HB")
+                app.sched_add_ms_var.set("500")
+                app._add_sched_from_inputs()
+                self.assertEqual(len(app.scheduled_commands), 1)
+
+                app._on_close()
+                self.assertFalse(app.serial_runner.is_connected)
+                self.assertTrue(os.path.exists(cfg_path))
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertEqual(saved["version"], "1.0.1")
+                self.assertEqual(saved["active_mode"], "serial")
+                self.assertEqual(saved["serial"]["port"], "COM11")
+                self.assertEqual(len(saved["serial"]["scheduled_commands"]), 1)
+            finally:
+                try:
+                    if root.winfo_exists():
+                        app._cancel_scheduled_callbacks()
+                        root.destroy()
+                except Exception:
+                    pass
+
+    def test_script_and_serial_workspaces_are_isolated(self) -> None:
+        transport = MockLoopbackTransport(
+            responder=lambda _d: b"[1/4] temp=95.0\nERROR: uart crc\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "cfg.json")
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = StressTerminalApp(
+                    root,
+                    config_path=cfg_path,
+                    session_path=None,
+                    initial_mode="script",
+                    initial_port="COM11",
+                    serial_transport_factory=lambda: transport,
+                )
+
+                # 1. Populate script workspace
+                app.filter_inc_var.set("latency")
+                app._apply_filter_now()
+                app._handle_log_line("stdout", "[3/10] latency=220ms")
+                app._handle_log_line("stderr", "ERROR: script timeout")
+                self.assertEqual(len(app.log_entries), 2)
+                self.assertEqual(len(app.anomaly_entries), 1)
+                self.assertAlmostEqual(app.overall_pct, 30.0)
+                script_text_snapshot = app.term_text.get("1.0", "end").strip()
+                self.assertIn("latency=220ms", script_text_snapshot)
+
+                # 2. Switch to serial mode -> completely clean & isolated
+                app._switch_mode("serial")
+                self.assertEqual(len(app.log_entries), 0)
+                self.assertEqual(len(app.anomaly_entries), 0)
+                self.assertAlmostEqual(app.overall_pct, 0.0)
+                self.assertEqual(app.filter_inc_var.get(), "")
+                self.assertEqual(app.term_text.get("1.0", "end").strip(), "")
+                self.assertEqual(app.anom_text.get("1.0", "end").strip(), "")
+                self.assertEqual(app.line_count_lbl.cget("text"), "0 / 0 行")
+
+                # 3. Open serial & generate serial logs + anomalies while also receiving a background script event
+                app.open_serial()
+                app.serial_tx_var.set("PING")
+                app._send_serial_manual()
+                app._enqueue_mode_event("script", {"type": "line", "stream": "stdout", "text": "[6/10] latency=80ms"})
+
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    app._drain_pending_events_sync()
+                    root.update()
+                    if len(app.anomaly_entries) >= 1 and len(app._ws("script").log_entries) >= 3:
+                        break
+                    time.sleep(0.02)
+
+                # Serial workspace only has serial lines; script workspace got the background script line
+                serial_texts = [e.text for e in app.log_entries]
+                self.assertTrue(any("uart crc" in t for t in serial_texts))
+                self.assertFalse(any("latency=80ms" in t for t in serial_texts))
+                self.assertAlmostEqual(app.overall_pct, 25.0)
+
+                # 4. Clearing serial logs & anomalies must not affect script workspace
+                app.clear_logs()
+                app._clear_anomalies()
+                self.assertEqual(len(app.log_entries), 0)
+                self.assertEqual(len(app.anomaly_entries), 0)
+
+                app._switch_mode("script")
+                self.assertEqual(len(app.log_entries), 3)
+                self.assertEqual(len(app.anomaly_entries), 1)
+                self.assertAlmostEqual(app.overall_pct, 60.0)
+                self.assertEqual(app.filter_inc_var.get(), "latency")
+                self.assertIn("latency=80ms", app.term_text.get("1.0", "end"))
+
+                # 5. Config saves separate script and serial filters/watches/rules
+                app._on_close()
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertEqual(saved["filter"]["include"], "latency")
+                self.assertEqual(saved["serial"]["filter"]["include"], "")
+                self.assertNotEqual(
+                    [w["pattern"] for w in saved["watch_rules"]],
+                    [w["pattern"] for w in saved["serial"]["watch_rules"]],
+                )
+            finally:
+                try:
+                    if root.winfo_exists():
+                        app._cancel_scheduled_callbacks()
+                        root.destroy()
+                except Exception:
+                    pass
+
+    def test_high_throughput_dual_mode_batch_drain_and_trim(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = StressTerminalApp(
+                root,
+                config_path=None,
+                session_path=None,
+                initial_mode="script",
+            )
+            app.max_log_entries = 1200
+
+            for i in range(1500):
+                app._enqueue_mode_event("script", {"type": "line", "stream": "stdout", "text": f"[{i+1}/1500] latency={10 + (i % 50)}"})
+                app._enqueue_mode_event("serial", {"type": "line", "stream": "stdout", "text": f"rx frame seq={i} temp={30 + (i % 20)}"})
+
+            t0 = time.monotonic()
+            while not app.event_queue.empty():
+                app._drain_pending_events_sync(max_batch=800, max_duration_sec=0.05)
+            elapsed = time.monotonic() - t0
+
+            self.assertLess(elapsed, 3.0)
+            self.assertEqual(len(app._ws("script").log_entries), 1200)
+            self.assertEqual(len(app._ws("serial").log_entries), 1200)
+            self.assertEqual(app._ws("script").next_line_no, 1501)
+            self.assertEqual(app._ws("serial").next_line_no, 1501)
+            self.assertEqual(app._ws("script").watch_rules[0].hits, 1500)
+            self.assertEqual(app._ws("serial").watch_rules[0].hits, 1500)
+        finally:
+            try:
+                if root.winfo_exists():
+                    app._cancel_scheduled_callbacks()
+                    root.destroy()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    unittest.main()

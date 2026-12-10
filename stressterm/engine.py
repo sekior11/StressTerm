@@ -491,8 +491,9 @@ class ProcessRunner:
         self._active_root_pid: int = 0
         self._active_root_ctime: Optional[int] = None
         self._attached_handle: Optional[int] = None
-        self._stdout_path: str = os.path.join(self.session_dir, "stdout.log")
-        self._stderr_path: str = os.path.join(self.session_dir, "stderr.log")
+        pid = os.getpid()
+        self._stdout_path: str = os.path.join(self.session_dir, f"stdout_{pid}.log")
+        self._stderr_path: str = os.path.join(self.session_dir, f"stderr_{pid}.log")
         self._out_offset: int = 0
         self._err_offset: int = 0
         self._command: str = ""

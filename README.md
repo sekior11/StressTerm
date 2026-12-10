@@ -1,6 +1,6 @@
-# <img src="assets/stressterm.png" width="48" height="48" align="center" alt="Icon" /> StressTerm
+# <img src="assets/stressterm.png" width="48" height="48" align="center" alt="Icon" /> StressTerm V1.0.1
 
-一个面向自动化脚本压测与长时间稳定性测试的桌面终端工具，基于 Python 与 Tkinter 构建（零第三方运行时依赖）。当前版本已支持异常自动保留、右下角实时运行时间与进度估算、自定义词条数值监控、词条实时过滤、退出自动暂停与断点续跑，以及独立设置窗口。
+一个面向自动化脚本压测、嵌入式串口调试与长时间稳定性测试的桌面终端工具，基于 Python 与 Tkinter 构建（零第三方运行时依赖）。V1.0.1 起在统一界面中同时支持**脚本压测（CMD）**与**串口终端（SERIAL）**双模式，并原生支持异常自动保留、右下角实时运行时间与进度估算、自定义词条数值监控、词条实时过滤、退出自动暂停与断点续跑，以及单/多指令定时发送。
 
 [GitHub Releases 下载最新版](https://github.com/sekior11/StressTerm/releases)
 
@@ -10,7 +10,9 @@
 
 StressTerm 专为嵌入式联调、App 自动化压测（如 ADB/UiAutomator 稳定性脚本）、接口压力测试与长耗时批量脚本场景打造。常规终端在高速输出日志时，关键报错极易被瞬间刷屏淹没，且缺少指标统计与断点暂停能力。StressTerm 在同一界面中集成：
 
-- 左侧主终端实时流式输出与 STDIN 交互
+- 左侧主终端实时流式输出与 STDIN / 串口 TX 交互
+- **原生串口终端（V1.0.1 新增）**：零第三方依赖枚举 COM 口与串口读写，支持波特率、数据位、校验位、停止位、流控、DTR/RTS、UTF-8/GBK 编码与 HEX 收发显示
+- **定时发送指令（V1.0.1 新增）**：支持单指令按毫秒周期/次数定时发送，以及多指令「独立周期」与「顺序轮询」定时队列
 - 词条实时包含 / 排除过滤与视图快捷切换
 - 右上角异常自动保留区（支持双击定位到主终端对应行）
 - 右中部自定义词条监控面板（自动提取后置数值与阈值告警）
@@ -56,6 +58,14 @@ StressTerm 专为嵌入式联调、App 自动化压测（如 ADB/UiAutomator 稳
 - 下次重新打开应用时，自动恢复历史日志、异常保留记录、词条统计、已用时间与进度条，并唤醒原挂起进程继续执行
 - 点击「⏹ 停止」可彻底终止运行中或暂停中的进程树并清理会话断点
 
+### 串口终端与定时发送指令（V1.0.1）
+
+- 顶部一键切换 **脚本压测 CMD** 与 **串口终端 SERIAL** 模式，串口日志无缝接入异常自动保留、词条监控与过滤引擎
+- 基于 Windows 原生 Win32 API（`SetupAPI` + `Win32 Overlapped I/O`）实现零依赖串口枚举与高并发读写，自动识别 USB 转串口设备友好名称（如 CH340/CH343/CP210x）
+- 完整串口参数配置：波特率（支持自定义）、数据位（5/6/7/8）、校验位（None/Odd/Even/Mark/Space）、停止位（1/1.5/2）、流控（None/RTS-CTS/XON-XOFF）、编码（UTF-8/GBK/ASCII）、DTR/RTS 实时控制、HEX 收发与暂停显示
+- **快捷定时发送**：底部发送区支持设置 `间隔(ms)` 与 `次数(0=无限)` 一键周期发送，并支持 `↑/↓` 翻阅发送历史
+- **多指令定时队列**：展开「多指令定时」抽屉可维护多条 ASCII/HEX 指令，支持**独立周期**（各指令按自身间隔独立触发）与**顺序轮询**（按列表顺序依次发送并支持指定轮次）两种压测调度模式
+
 ### 设置与报告导出
 
 - 独立设置窗口（`设置` 按钮或 `Ctrl + ,`）支持配置退出自动暂停开关、最大内存日志保留行数，以及展示 GitHub 图标与个人主页链接（支持浏览器跳转、一键复制与自定义链接）
@@ -75,12 +85,14 @@ StressTerm/
 │   ├── github-icon.svg      # 设置窗口 GitHub 矢量图标
 │   └── screenshot-main.png  # 主界面预览截图
 ├── stressterm/
-│   ├── __init__.py
+│   ├── __init__.py          # 版本信息（V1.0.1）
 │   ├── engine.py            # 日志引擎、异常检测、词条监控、过滤与进程流控制
 │   ├── proc_utils.py        # Windows 进程树挂起、恢复、句柄保活与终止工具
+│   ├── serial_utils.py      # 零依赖 Win32 串口驱动、枚举与定时指令调度器
 │   └── ui.py                # Graphite & Safety-Orange 深色桌面界面
 └── tests/
-    └── test_engine.py       # 核心引擎、进程挂起续跑与 UI 冒烟测试
+    ├── test_engine.py       # 核心引擎、进程挂起续跑与 UI 冒烟测试
+    └── test_serial.py       # 串口收发、HEX 编解码、定时调度与 UI 集成测试
 ```
 
 ## 本地运行
@@ -95,6 +107,12 @@ python main.py
 
 ```bash
 python main.py --cwd "C:\path\to\scripts" --cmd "python .\app_stress_test.py" --autorun
+```
+
+也可直接以串口模式启动并预填端口：
+
+```bash
+python main.py --mode serial --port COM11
 ```
 
 ## 打包为 EXE
