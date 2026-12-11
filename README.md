@@ -1,4 +1,4 @@
-# <img src="assets/stressterm.png" width="48" height="48" align="center" alt="Icon" /> StressTerm V1.0.2
+# <img src="assets/stressterm.png" width="48" height="48" align="center" alt="Icon" /> StressTerm 
 
 一个面向自动化脚本压测、嵌入式串口调试与长时间稳定性测试的桌面终端工具，基于 Python 与 Tkinter 构建（零第三方运行时依赖）。V1.0.1 起在统一界面中同时支持**脚本压测（CMD）**与**串口终端（SERIAL）**双模式，并在 V1.0.2 优化了 Windows 原生串口重叠 I/O（Overlapped I/O）与取消时序，避免高频 `CancelIoEx` 触发第三方 USB 转串口驱动（如 CH343）的内核竞态问题；原生支持异常自动保留、右下角实时运行时间与进度估算、自定义词条数值监控、词条实时过滤、退出自动暂停与断点续跑，以及单/多指令定时发送。
 
