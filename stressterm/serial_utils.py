@@ -419,6 +419,20 @@ if sys.platform == "win32":
             ("hEvent", wintypes.HANDLE),
         ]
 
+    class _COMSTAT(ctypes.Structure):
+        _fields_ = [
+            ("fCtsHold", wintypes.DWORD, 1),
+            ("fDsrHold", wintypes.DWORD, 1),
+            ("fRlsdHold", wintypes.DWORD, 1),
+            ("fXoffHold", wintypes.DWORD, 1),
+            ("fXoffSent", wintypes.DWORD, 1),
+            ("fEof", wintypes.DWORD, 1),
+            ("fTxim", wintypes.DWORD, 1),
+            ("fReserved", wintypes.DWORD, 25),
+            ("cbInQue", wintypes.DWORD),
+            ("cbOutQue", wintypes.DWORD),
+        ]
+
     _kernel32.CreateFileW.argtypes = [
         wintypes.LPCWSTR,
         wintypes.DWORD,
@@ -500,11 +514,18 @@ if sys.platform == "win32":
     _kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_OVERLAPPED)]
     _kernel32.CancelIoEx.restype = wintypes.BOOL
 
+    _kernel32.ClearCommError.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(_COMSTAT),
+    ]
+    _kernel32.ClearCommError.restype = wintypes.BOOL
+
 
 class Win32SerialTransport:
     """Native Win32 overlapped serial port I/O with zero external dependencies."""
 
-    def __init__(self) -> None:
+    def __init__(self, wait_timeout_ms: int = 2000) -> None:
         self._handle: Optional[int] = None
         self._read_event: Optional[int] = None
         self._write_event: Optional[int] = None
@@ -512,10 +533,14 @@ class Win32SerialTransport:
         self._rx_buf = ctypes.create_string_buffer(4096)
         self._write_lock = threading.Lock()
         self._close_lock = threading.Lock()
+        self._closing = False
+        self._read_idle = threading.Event()
+        self._read_idle.set()
+        self._wait_timeout_ms = max(200, int(wait_timeout_ms))
 
     @property
     def is_open(self) -> bool:
-        return self._handle is not None
+        return self._handle is not None and not self._closing
 
     def open(self, config: SerialConfig) -> None:
         if sys.platform != "win32":
@@ -609,6 +634,8 @@ class Win32SerialTransport:
                         _kernel32.CloseHandle(ev)
                 raise OSError("创建串口事件句柄失败")
 
+            self._closing = False
+            self._read_idle.set()
             self._handle = handle
             self._read_event = read_ev
             self._write_event = write_ev
@@ -623,81 +650,126 @@ class Win32SerialTransport:
 
     def close(self) -> None:
         with self._close_lock:
+            self._closing = True
             if self._stop_event:
                 try:
                     _kernel32.SetEvent(self._stop_event)
                 except Exception:
                     pass
             handle = self._handle
-            self._handle = None
             if handle:
                 try:
                     _kernel32.CancelIoEx(handle, None)
                 except Exception:
                     pass
-                try:
-                    _kernel32.CloseHandle(handle)
-                except Exception:
-                    pass
-            for attr in ("_read_event", "_write_event", "_stop_event"):
-                ev = getattr(self, attr)
-                setattr(self, attr, None)
-                if ev:
+
+        # Wait for active read()/write() overlapped I/O to finish before closing handles
+        self._read_idle.wait(timeout=1.0)
+        with self._write_lock:
+            with self._close_lock:
+                handle = self._handle
+                self._handle = None
+                if handle:
                     try:
-                        _kernel32.CloseHandle(ev)
+                        _kernel32.CloseHandle(handle)
                     except Exception:
                         pass
+                for attr in ("_read_event", "_write_event", "_stop_event"):
+                    ev = getattr(self, attr)
+                    setattr(self, attr, None)
+                    if ev:
+                        try:
+                            _kernel32.CloseHandle(ev)
+                        except Exception:
+                            pass
 
     def read(self, max_bytes: int = 4096) -> bytes:
+        if max_bytes <= 0 or self._closing:
+            return b""
         handle = self._handle
         read_ev = self._read_event
         stop_ev = self._stop_event
         if not handle or not read_ev or not stop_ev:
             return b""
 
-        _kernel32.ResetEvent(read_ev)
-        read_len = min(max_bytes, len(self._rx_buf))
-        buf = self._rx_buf if read_len == len(self._rx_buf) else ctypes.create_string_buffer(max_bytes)
-        bytes_read = wintypes.DWORD(0)
-        ov = _OVERLAPPED()
-        ov.hEvent = read_ev
-
-        ok = _kernel32.ReadFile(handle, buf, read_len, ctypes.byref(bytes_read), ctypes.byref(ov))
-        if ok:
-            return buf.raw[: bytes_read.value]
-
-        err = ctypes.get_last_error()
-        if err != _ERROR_IO_PENDING:
-            if err == _ERROR_OPERATION_ABORTED or not self._handle:
+        self._read_idle.clear()
+        try:
+            if self._closing or self._handle != handle:
                 return b""
-            raise OSError(err, f"串口读取异常: {ctypes.FormatError(err).strip()}")
 
-        handles = (wintypes.HANDLE * 2)(stop_ev, read_ev)
-        wait_res = _kernel32.WaitForMultipleObjects(2, handles, False, 100)
-        if wait_res == _WAIT_OBJECT_0:
-            _kernel32.CancelIoEx(handle, ctypes.byref(ov))
-            return b""
-        if wait_res == _WAIT_TIMEOUT:
-            _kernel32.CancelIoEx(handle, ctypes.byref(ov))
-            dummy = wintypes.DWORD(0)
-            _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(dummy), True)
-            return buf.raw[: dummy.value]
+            # Query queued bytes first so available data reads synchronously without CancelIoEx
+            errors = wintypes.DWORD(0)
+            comstat = _COMSTAT()
+            if not _kernel32.ClearCommError(handle, ctypes.byref(errors), ctypes.byref(comstat)):
+                err = ctypes.get_last_error()
+                if self._closing or not self._handle:
+                    return b""
+                raise OSError(err, f"串口状态查询失败: {ctypes.FormatError(err).strip()}")
 
-        got = wintypes.DWORD(0)
-        if not _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(got), False):
+            read_len = min(max_bytes, len(self._rx_buf))
+            if comstat.cbInQue > 0:
+                read_len = min(read_len, int(comstat.cbInQue))
+
+            if self._closing or self._handle != handle:
+                return b""
+
+            _kernel32.ResetEvent(read_ev)
+            buf = self._rx_buf
+            bytes_read = wintypes.DWORD(0)
+            ov = _OVERLAPPED()
+            ov.hEvent = read_ev
+
+            ok = _kernel32.ReadFile(handle, buf, read_len, ctypes.byref(bytes_read), ctypes.byref(ov))
+            if ok:
+                return buf.raw[: bytes_read.value]
+
             err = ctypes.get_last_error()
-            if err == _ERROR_OPERATION_ABORTED or not self._handle:
+            if err != _ERROR_IO_PENDING:
+                if self._closing or not self._handle:
+                    return b""
+                raise OSError(err, f"串口读取异常: {ctypes.FormatError(err).strip()}")
+
+            handles = (wintypes.HANDLE * 2)(stop_ev, read_ev)
+            wait_res = _kernel32.WaitForMultipleObjects(2, handles, False, self._wait_timeout_ms)
+            if wait_res == _WAIT_OBJECT_0:
+                # close() already called CancelIoEx(handle, None); wait briefly for IRP drain
+                if _kernel32.WaitForSingleObject(read_ev, 100) == _WAIT_TIMEOUT:
+                    _kernel32.CancelIoEx(handle, ctypes.byref(ov))
+                    dummy = wintypes.DWORD(0)
+                    _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(dummy), True)
+                else:
+                    dummy = wintypes.DWORD(0)
+                    _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(dummy), False)
                 return b""
-            raise OSError(err, f"串口读取完成失败: {ctypes.FormatError(err).strip()}")
-        return buf.raw[: got.value]
+            if wait_res == _WAIT_TIMEOUT:
+                _kernel32.CancelIoEx(handle, ctypes.byref(ov))
+                dummy = wintypes.DWORD(0)
+                if _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(dummy), True):
+                    return buf.raw[: dummy.value]
+                err = ctypes.get_last_error()
+                if self._closing or err == _ERROR_OPERATION_ABORTED or not self._handle:
+                    return b""
+                raise OSError(err, f"串口读取超时取消失败: {ctypes.FormatError(err).strip()}")
+
+            got = wintypes.DWORD(0)
+            if not _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(got), False):
+                err = ctypes.get_last_error()
+                if self._closing or not self._handle:
+                    return b""
+                raise OSError(err, f"串口读取完成失败: {ctypes.FormatError(err).strip()}")
+            return buf.raw[: got.value]
+        finally:
+            self._read_idle.set()
 
     def write(self, data: bytes) -> int:
         if not data:
             return 0
+        if self._closing:
+            raise OSError("串口已关闭")
         with self._write_lock:
             handle = self._handle
             write_ev = self._write_event
-            if not handle or not write_ev:
+            if self._closing or not handle or not write_ev:
                 raise OSError("串口未打开")
 
             _kernel32.ResetEvent(write_ev)
@@ -717,6 +789,8 @@ class Win32SerialTransport:
             wait_res = _kernel32.WaitForSingleObject(write_ev, 2000)
             if wait_res != _WAIT_OBJECT_0:
                 _kernel32.CancelIoEx(handle, ctypes.byref(ov))
+                dummy = wintypes.DWORD(0)
+                _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(dummy), True)
                 raise TimeoutError("串口写入超时")
 
             if not _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(written), False):

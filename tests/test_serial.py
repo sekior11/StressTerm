@@ -84,8 +84,8 @@ class MockLoopbackTransport:
 
 
 class TestSerialHelpers(unittest.TestCase):
-    def test_version_is_1_0_1(self) -> None:
-        self.assertEqual(__version__, "1.0.1")
+    def test_version_is_1_0_2(self) -> None:
+        self.assertEqual(__version__, "1.0.2")
 
     def test_hex_parse_and_format(self) -> None:
         self.assertEqual(parse_hex_bytes("AA 55 01 0d"), b"\xaa\x55\x01\x0d")
@@ -272,7 +272,7 @@ class TestSerialUiIntegration(unittest.TestCase):
                 self.assertTrue(os.path.exists(cfg_path))
                 with open(cfg_path, "r", encoding="utf-8") as f:
                     saved = json.load(f)
-                self.assertEqual(saved["version"], "1.0.1")
+                self.assertEqual(saved["version"], "1.0.2")
                 self.assertEqual(saved["active_mode"], "serial")
                 self.assertEqual(saved["serial"]["port"], "COM11")
                 self.assertEqual(len(saved["serial"]["scheduled_commands"]), 1)
@@ -409,6 +409,130 @@ class TestSerialUiIntegration(unittest.TestCase):
                     root.destroy()
             except Exception:
                 pass
+
+
+class TestWin32SerialTransportSafety(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Win32SerialTransport tests require Windows")
+    def test_normal_overlapped_read_never_calls_cancel_io(self) -> None:
+        import ctypes
+        from unittest.mock import patch
+        from stressterm import serial_utils
+
+        transport = serial_utils.Win32SerialTransport(wait_timeout_ms=2000)
+        transport._handle = 101
+        transport._read_event = 201
+        transport._write_event = 202
+        transport._stop_event = 203
+        transport._closing = False
+
+        calls = {"cancel": 0, "wait_timeouts": []}
+
+        class FakeKernel32:
+            def ClearCommError(self, handle, err_ptr, stat_ptr):
+                stat = ctypes.cast(stat_ptr, ctypes.POINTER(serial_utils._COMSTAT)).contents
+                stat.cbInQue = 0
+                return 1
+
+            def ResetEvent(self, ev):
+                return 1
+
+            def ReadFile(self, handle, buf, length, read_ptr, ov_ptr):
+                return 0  # triggers ERROR_IO_PENDING
+
+            def WaitForMultipleObjects(self, count, handles, wait_all, timeout_ms):
+                calls["wait_timeouts"].append(timeout_ms)
+                return serial_utils._WAIT_OBJECT_0 + 1  # read_ev signaled
+
+            def GetOverlappedResult(self, handle, ov_ptr, got_ptr, wait):
+                ctypes.cast(got_ptr, ctypes.POINTER(ctypes.c_ulong)).contents.value = 4
+                return 1
+
+            def CancelIoEx(self, handle, ov_ptr):
+                calls["cancel"] += 1
+                return 1
+
+        transport._rx_buf[:4] = b"PING"
+        with patch.object(serial_utils, "_kernel32", FakeKernel32()), patch.object(
+            ctypes, "get_last_error", return_value=serial_utils._ERROR_IO_PENDING
+        ):
+            data = transport.read(4096)
+
+        self.assertEqual(data, b"PING")
+        self.assertEqual(calls["cancel"], 0)
+        self.assertEqual(calls["wait_timeouts"], [2000])
+
+    @unittest.skipUnless(os.name == "nt", "Win32SerialTransport tests require Windows")
+    def test_close_drains_read_before_closing_handles_without_double_cancel(self) -> None:
+        import ctypes
+        from unittest.mock import patch
+        from stressterm import serial_utils
+
+        transport = serial_utils.Win32SerialTransport(wait_timeout_ms=2000)
+        transport._handle = 101
+        transport._read_event = 201
+        transport._write_event = 202
+        transport._stop_event = 203
+        transport._closing = False
+
+        order = []
+        read_started = threading.Event()
+        stop_signaled = threading.Event()
+
+        class FakeKernel32:
+            def ClearCommError(self, handle, err_ptr, stat_ptr):
+                return 1
+
+            def ResetEvent(self, ev):
+                return 1
+
+            def ReadFile(self, handle, buf, length, read_ptr, ov_ptr):
+                read_started.set()
+                return 0
+
+            def WaitForMultipleObjects(self, count, handles, wait_all, timeout_ms):
+                stop_signaled.wait(timeout=1.0)
+                return serial_utils._WAIT_OBJECT_0
+
+            def SetEvent(self, ev):
+                order.append(("SetEvent", ev))
+                stop_signaled.set()
+                return 1
+
+            def CancelIoEx(self, handle, ov_ptr):
+                order.append(("CancelIoEx", handle, bool(ov_ptr)))
+                return 1
+
+            def WaitForSingleObject(self, ev, timeout_ms):
+                return serial_utils._WAIT_OBJECT_0
+
+            def GetOverlappedResult(self, handle, ov_ptr, got_ptr, wait):
+                order.append(("DrainGetOverlappedResult", handle))
+                return 0
+
+            def CloseHandle(self, handle):
+                order.append(("CloseHandle", handle))
+                return 1
+
+        read_result = []
+
+        def run_read() -> None:
+            with patch.object(ctypes, "get_last_error", return_value=serial_utils._ERROR_IO_PENDING):
+                read_result.append(transport.read(4096))
+
+        with patch.object(serial_utils, "_kernel32", FakeKernel32()):
+            t = threading.Thread(target=run_read)
+            t.start()
+            self.assertTrue(read_started.wait(timeout=1.0))
+            transport.close()
+            t.join(timeout=1.0)
+
+        self.assertEqual(read_result, [b""])
+        cancel_calls = [c for c in order if c[0] == "CancelIoEx"]
+        self.assertEqual(len(cancel_calls), 1)
+        self.assertEqual(cancel_calls[0], ("CancelIoEx", 101, False))
+        drain_idx = order.index(("DrainGetOverlappedResult", 101))
+        close_idx = order.index(("CloseHandle", 101))
+        self.assertLess(drain_idx, close_idx)
 
 
 if __name__ == "__main__":
