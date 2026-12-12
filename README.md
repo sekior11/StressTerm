@@ -1,4 +1,4 @@
-# <img src="assets/stressterm.png" width="48" height="48" align="center" alt="Icon" /> StressTerm 
+# <img src="assets/stressterm.png" width="48" height="48" align="center" alt="Icon" /> StressTerm
 
 一个面向自动化脚本压测、嵌入式串口调试与长时间稳定性测试的桌面终端工具，基于 Python 与 Tkinter 构建（零第三方运行时依赖）。V1.0.1 起在统一界面中同时支持**脚本压测（CMD）**与**串口终端（SERIAL）**双模式，并在 V1.0.2 优化了 Windows 原生串口重叠 I/O（Overlapped I/O）与取消时序，避免高频 `CancelIoEx` 触发第三方 USB 转串口驱动（如 CH343）的内核竞态问题；原生支持异常自动保留、右下角实时运行时间与进度估算、自定义词条数值监控、词条实时过滤、退出自动暂停与断点续跑，以及单/多指令定时发送。
 
@@ -65,6 +65,7 @@ StressTerm 专为嵌入式联调、App 自动化压测（如 ADB/UiAutomator 稳
 - 完整串口参数配置：波特率（支持自定义）、数据位（5/6/7/8）、校验位（None/Odd/Even/Mark/Space）、停止位（1/1.5/2）、流控（None/RTS-CTS/XON-XOFF）、编码（UTF-8/GBK/ASCII）、DTR/RTS 实时控制、HEX 收发与暂停显示
 - **快捷定时发送**：底部发送区支持设置 `间隔(ms)` 与 `次数(0=无限)` 一键周期发送，并支持 `↑/↓` 翻阅发送历史
 - **多指令定时队列**：展开「多指令定时」抽屉可维护多条 ASCII/HEX 指令，支持**独立周期**（各指令按自身间隔独立触发）与**顺序轮询**（按列表顺序依次发送并支持指定轮次）两种压测调度模式
+- **关闭串口自动保存日志**：默认开启；无论手动关闭、异常断连还是直接退出应用，都会自动将当前串口日志、词条统计与异常记录保存至 `serial_logs/`（可在「设置」中开关或自定义保存目录）
 
 ### 设置与报告导出
 
@@ -85,7 +86,7 @@ StressTerm/
 │   ├── github-icon.svg      # 设置窗口 GitHub 矢量图标
 │   └── screenshot-main.png  # 主界面预览截图
 ├── stressterm/
-│   ├── __init__.py          # 版本信息（V1.0.2）
+│   ├── __init__.py          # 版本信息（V1.0.3）
 │   ├── engine.py            # 日志引擎、异常检测、词条监控、过滤与进程流控制
 │   ├── proc_utils.py        # Windows 进程树挂起、恢复、句柄保活与终止工具
 │   ├── serial_utils.py      # 零依赖 Win32 串口驱动、枚举与定时指令调度器
@@ -136,6 +137,7 @@ build_exe.bat
 程序会在同级目录自动读写配置与断点文件：
 
 - `stressterm_config.json`：命令历史、工作目录、异常规则、自定义词条、过滤条件与个人设置
+- `serial_logs/`：关闭串口时自动保存的历史串口日志目录（可通过设置自定义路径）
 - `stressterm_session.json` & `.stressterm_session/`：暂停断点会话快照与输出流缓存（正常停止或执行完成后自动清理）
 
 ## 测试

@@ -84,8 +84,8 @@ class MockLoopbackTransport:
 
 
 class TestSerialHelpers(unittest.TestCase):
-    def test_version_is_1_0_2(self) -> None:
-        self.assertEqual(__version__, "1.0.2")
+    def test_version_is_1_0_3(self) -> None:
+        self.assertEqual(__version__, "1.0.3")
 
     def test_hex_parse_and_format(self) -> None:
         self.assertEqual(parse_hex_bytes("AA 55 01 0d"), b"\xaa\x55\x01\x0d")
@@ -272,7 +272,7 @@ class TestSerialUiIntegration(unittest.TestCase):
                 self.assertTrue(os.path.exists(cfg_path))
                 with open(cfg_path, "r", encoding="utf-8") as f:
                     saved = json.load(f)
-                self.assertEqual(saved["version"], "1.0.2")
+                self.assertEqual(saved["version"], "1.0.3")
                 self.assertEqual(saved["active_mode"], "serial")
                 self.assertEqual(saved["serial"]["port"], "COM11")
                 self.assertEqual(len(saved["serial"]["scheduled_commands"]), 1)
@@ -533,6 +533,110 @@ class TestWin32SerialTransportSafety(unittest.TestCase):
         drain_idx = order.index(("DrainGetOverlappedResult", 101))
         close_idx = order.index(("CloseHandle", 101))
         self.assertLess(drain_idx, close_idx)
+
+
+    def test_auto_save_serial_log_on_manual_and_unexpected_close(self) -> None:
+        from stressterm.ui import SettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "cfg.json")
+            log_dir = os.path.join(tmpdir, "custom_serial_logs")
+            transport = MockLoopbackTransport(responder=lambda d: b"temp=88.5\nERROR: uart timeout\n")
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = StressTerminalApp(
+                    root,
+                    config_path=cfg_path,
+                    session_path=None,
+                    initial_mode="serial",
+                    initial_port="COM11",
+                    serial_transport_factory=lambda: transport,
+                    serial_log_dir=log_dir,
+                )
+                self.assertTrue(app.auto_save_serial_log)
+
+                # 1. Open, exchange data, and manually close -> should auto-save log file
+                app.open_serial()
+                app.serial_tx_var.set("PING")
+                app._send_serial_manual()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    app._drain_pending_events_sync()
+                    root.update()
+                    if len(app.anomaly_entries) >= 1:
+                        break
+                    time.sleep(0.02)
+
+                app.close_serial()
+                saved_files = [f for f in os.listdir(log_dir) if f.endswith(".log")]
+                self.assertEqual(len(saved_files), 1)
+                with open(os.path.join(log_dir, saved_files[0]), "r", encoding="utf-8") as f:
+                    first_log = f.read()
+                self.assertIn("COM11", first_log)
+                self.assertIn("TX >> PING", first_log)
+                self.assertIn("ERROR: uart timeout", first_log)
+                self.assertTrue(any("串口日志已自动保存至" in e.text for e in app.log_entries))
+
+                # 2. Reopen, switch UI to script mode, trigger unexpected unplug -> still saves serial workspace logs
+                app.open_serial()
+                app.serial_tx_var.set("PING2")
+                app._send_serial_manual()
+                app._switch_mode("script")
+                app._handle_log_line("stdout", "SCRIPT_ONLY_LINE")
+                transport.fail_on_read = True
+
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    app._drain_pending_events_sync()
+                    root.update()
+                    if not app.serial_runner.is_connected and len([f for f in os.listdir(log_dir) if f.endswith(".log")]) >= 2:
+                        break
+                    time.sleep(0.02)
+
+                saved_files = sorted(f for f in os.listdir(log_dir) if f.endswith(".log"))
+                self.assertEqual(len(saved_files), 2)
+                with open(os.path.join(log_dir, saved_files[1]), "r", encoding="utf-8") as f:
+                    second_log = f.read()
+                self.assertIn("TX >> PING2", second_log)
+                self.assertNotIn("SCRIPT_ONLY_LINE", second_log)
+
+                # 3. Disable auto-save via SettingsDialog -> closing serial does not write a 3rd file
+                dlg = SettingsDialog(
+                    root,
+                    auto_pause_on_exit=app.auto_pause_on_exit,
+                    max_log_entries=app.max_log_entries,
+                    github_url=app.github_url,
+                    on_open_anomaly_rules=lambda: None,
+                    on_save=app._apply_settings,
+                    auto_save_serial_log=app.auto_save_serial_log,
+                    serial_log_dir=app.serial_log_dir,
+                    on_save_serial=app._apply_serial_settings,
+                )
+                dlg.auto_save_serial_var.set(False)
+                dlg._save()
+                self.assertFalse(app.auto_save_serial_log)
+
+                transport.fail_on_read = False
+                app._switch_mode("serial")
+                app.open_serial()
+                app.serial_tx_var.set("PING3")
+                app._send_serial_manual()
+                app._on_close()
+                saved_files = [f for f in os.listdir(log_dir) if f.endswith(".log")]
+                self.assertEqual(len(saved_files), 2)
+
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    saved_cfg = json.load(f)
+                self.assertFalse(saved_cfg["auto_save_serial_log"])
+                self.assertEqual(saved_cfg["serial_log_dir"], log_dir)
+            finally:
+                try:
+                    if root.winfo_exists():
+                        app._cancel_scheduled_callbacks()
+                        root.destroy()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

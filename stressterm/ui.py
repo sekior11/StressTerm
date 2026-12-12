@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import json
 import os
 import queue
+import re
 import sys
 import time
 import tkinter as tk
@@ -102,6 +103,7 @@ def _resource_path(rel_path: str) -> str:
 DEFAULT_CONFIG_FILE = os.path.join(_app_base_dir(), "stressterm_config.json")
 DEFAULT_SESSION_FILE = os.path.join(_app_base_dir(), "stressterm_session.json")
 DEFAULT_SESSION_DIR = os.path.join(_app_base_dir(), ".stressterm_session")
+DEFAULT_SERIAL_LOG_DIR = os.path.join(_app_base_dir(), "serial_logs")
 DEFAULT_GITHUB_URL = "https://github.com/sekior11"
 
 
@@ -444,10 +446,13 @@ class SettingsDialog(tk.Toplevel):
         github_url: str,
         on_open_anomaly_rules: Callable[[], None],
         on_save: Callable[[bool, int, str], None],
+        auto_save_serial_log: bool = True,
+        serial_log_dir: str = "",
+        on_save_serial: Optional[Callable[[bool, str], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.title(f"设置 · StressTerm V{__version__}")
-        self.geometry("620x440")
+        self.geometry("640x510")
         self.resizable(False, False)
         self.configure(bg=COLORS["ground"])
         self.transient(parent)
@@ -462,9 +467,12 @@ class SettingsDialog(tk.Toplevel):
 
         self._on_open_anomaly_rules = on_open_anomaly_rules
         self._on_save = on_save
+        self._on_save_serial = on_save_serial
         self._github_icon_img: Optional[tk.PhotoImage] = _load_github_icon(34)
 
         self.auto_pause_var = tk.BooleanVar(value=auto_pause_on_exit)
+        self.auto_save_serial_var = tk.BooleanVar(value=auto_save_serial_log)
+        self.serial_log_dir_var = tk.StringVar(value=serial_log_dir or DEFAULT_SERIAL_LOG_DIR)
         self.max_logs_var = tk.StringVar(value=str(max_log_entries))
         self.github_url_var = tk.StringVar(value=github_url or DEFAULT_GITHUB_URL)
 
@@ -501,6 +509,33 @@ class SettingsDialog(tk.Toplevel):
             activeforeground=COLORS["text"],
             font=ui_font,
         ).pack(anchor="w", pady=(0, 8))
+
+        tk.Checkbutton(
+            gen_body,
+            text="关闭串口时自动保存串口日志到本地目录",
+            variable=self.auto_save_serial_var,
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["surface"],
+            activeforeground=COLORS["text"],
+            font=ui_font,
+        ).pack(anchor="w", pady=(0, 8))
+
+        row_slog = tk.Frame(gen_body, bg=COLORS["surface"])
+        row_slog.pack(fill="x", pady=(0, 8))
+        tk.Label(row_slog, text="串口日志目录", bg=COLORS["surface"], fg=COLORS["text_secondary"], font=ui_font).pack(side="left", padx=(0, 8))
+        slog_wrap, _ = _make_input(row_slog, self.serial_log_dir_var, font=mono_small)
+        slog_wrap.pack(side="left", fill="x", expand=True)
+        _make_button(
+            row_slog,
+            "浏览...",
+            self._browse_serial_log_dir,
+            font=ui_font,
+            variant="secondary",
+            padx=8,
+            pady=2,
+        ).pack(side="left", padx=(6, 0))
 
         row_buf = tk.Frame(gen_body, bg=COLORS["surface"])
         row_buf.pack(fill="x")
@@ -605,6 +640,15 @@ class SettingsDialog(tk.Toplevel):
         self.copy_btn.configure(text="已复制")
         self.after(1500, lambda: self.copy_btn.winfo_exists() and self.copy_btn.configure(text="复制链接"))
 
+    def _browse_serial_log_dir(self) -> None:
+        chosen = filedialog.askdirectory(
+            title="选择串口日志自动保存目录",
+            initialdir=self.serial_log_dir_var.get().strip() or _app_base_dir(),
+            parent=self,
+        )
+        if chosen:
+            self.serial_log_dir_var.set(chosen)
+
     def _open_rules(self) -> None:
         self._on_open_anomaly_rules()
 
@@ -616,6 +660,9 @@ class SettingsDialog(tk.Toplevel):
             return
         url = self.github_url_var.get().strip() or DEFAULT_GITHUB_URL
         self._on_save(self.auto_pause_var.get(), max_logs, url)
+        if self._on_save_serial is not None:
+            log_dir = self.serial_log_dir_var.get().strip() or DEFAULT_SERIAL_LOG_DIR
+            self._on_save_serial(self.auto_save_serial_var.get(), log_dir)
         self.destroy()
 
 
@@ -664,6 +711,7 @@ class StressTerminalApp:
         initial_mode: str = "",
         initial_port: str = "",
         serial_transport_factory: Optional[Callable[[], SerialTransport]] = None,
+        serial_log_dir: Optional[str] = None,
     ) -> None:
         self.root = root
         self.config_path = config_path
@@ -745,6 +793,16 @@ class StressTerminalApp:
         self._last_prog_bar_state: Optional[tuple] = None
         self.cmd_history: list[str] = []
         self.auto_pause_on_exit: bool = True
+        self.auto_save_serial_log: bool = True
+        if serial_log_dir is not None:
+            self.serial_log_dir: str = serial_log_dir
+        elif config_path:
+            self.serial_log_dir = os.path.join(os.path.dirname(os.path.abspath(config_path)), "serial_logs")
+        else:
+            self.serial_log_dir = ""
+        self._serial_unsaved: bool = False
+        self._serial_active_port: str = ""
+        self._serial_active_baud: str = ""
         self.max_log_entries: int = self.MAX_LOG_ENTRIES
         self.github_url: str = DEFAULT_GITHUB_URL
 
@@ -2603,6 +2661,9 @@ class StressTerminalApp:
 
         self.serial_connected_since = time.monotonic()
         self.serial_last_elapsed = 0.0
+        self._serial_unsaved = True
+        self._serial_active_port = cfg.port
+        self._serial_active_baud = str(cfg.baudrate)
         ws_serial.current_run_pct = 0.0
         ws_serial.overall_pct = 0.0
         ws_serial.progress_detail = f"{cfg.port} · {cfg.baudrate} {cfg.bytesize}{cfg.parity[0]}{cfg.stopbits}"
@@ -2627,6 +2688,7 @@ class StressTerminalApp:
             self.serial_connected_since = None
         self.serial_runner.close()
         self._set_serial_disconnected_ui("串口已关闭")
+        self._drain_pending_events_sync()
 
     def _set_serial_disconnected_ui(self, detail: str) -> None:
         self.serial_status_detail = detail
@@ -2930,6 +2992,7 @@ class StressTerminalApp:
                 else:
                     self._set_serial_disconnected_ui("串口已关闭")
                     self._append_system_line("串口已关闭", mode="serial")
+                self._auto_save_serial_log()
             elif etype == "schedule_tick":
                 if ev.get("source") == "multi" and self._sched_drawer_visible:
                     self._refresh_sched_tree()
@@ -3514,12 +3577,19 @@ class StressTerminalApp:
             github_url=self.github_url,
             on_open_anomaly_rules=self._open_anomaly_rules,
             on_save=self._apply_settings,
+            auto_save_serial_log=self.auto_save_serial_log,
+            serial_log_dir=self.serial_log_dir or DEFAULT_SERIAL_LOG_DIR,
+            on_save_serial=self._apply_serial_settings,
         )
 
     def _apply_settings(self, auto_pause: bool, max_logs: int, github_url: str) -> None:
         self.auto_pause_on_exit = auto_pause
         self.max_log_entries = max_logs
         self.github_url = github_url
+
+    def _apply_serial_settings(self, auto_save: bool, log_dir: str) -> None:
+        self.auto_save_serial_log = auto_save
+        self.serial_log_dir = log_dir
 
     def _open_anomaly_rules(self) -> None:
         ws = self._ws()
@@ -3547,6 +3617,8 @@ class StressTerminalApp:
             "cwd": self.cwd_var.get(),
             "repeat": self.repeat_var.get(),
             "auto_pause_on_exit": self.auto_pause_on_exit,
+            "auto_save_serial_log": self.auto_save_serial_log,
+            "serial_log_dir": self.serial_log_dir,
             "max_log_entries": self.max_log_entries,
             "github_url": self.github_url,
             "anomaly_rules": [r.to_dict() for r in ws_script.anomaly_detector.rules],
@@ -3641,6 +3713,10 @@ class StressTerminalApp:
                 self.repeat_var.set(str(data["repeat"]))
             if "auto_pause_on_exit" in data:
                 self.auto_pause_on_exit = bool(data["auto_pause_on_exit"])
+            if "auto_save_serial_log" in data:
+                self.auto_save_serial_log = bool(data["auto_save_serial_log"])
+            if data.get("serial_log_dir"):
+                self.serial_log_dir = str(data["serial_log_dir"])
             if data.get("max_log_entries"):
                 try:
                     self.max_log_entries = max(1000, int(data["max_log_entries"]))
@@ -3725,6 +3801,91 @@ class StressTerminalApp:
         except Exception:
             pass
 
+    def _build_report_lines(self, mode: str) -> list[str]:
+        ws = self._ws(mode)
+        if mode == "serial":
+            elapsed = (
+                time.monotonic() - self.serial_connected_since
+                if self.serial_connected_since is not None
+                else self.serial_last_elapsed
+            )
+            port_info = self._serial_active_port or extract_port_device(self.serial_port_var.get()) or "UNKNOWN"
+            baud_info = self._serial_active_baud or self.serial_baud_var.get()
+            status_desc = self.serial_status_detail or ws.progress_detail
+            mode_line = (
+                f"模式: 串口终端 ({port_info} @ {baud_info} | {status_desc} | "
+                f"RX={self.serial_runner.rx_bytes}B TX={self.serial_runner.tx_bytes}B)"
+            )
+            detail_line = status_desc
+        else:
+            elapsed = (
+                self.base_elapsed + (time.monotonic() - self.run_start_monotonic)
+                if self.run_start_monotonic is not None
+                else self.last_elapsed
+            )
+            mode_line = f"模式: 脚本压测 | 命令: {self.cmd_var.get()}"
+            detail_line = ws.progress_detail
+        lines = [
+            f"================ StressTerm V{__version__} 压测报告 ================",
+            mode_line,
+            f"运行时间: {format_duration(elapsed)}",
+            f"执行进度: {ws.overall_pct:.1f}% ({detail_line})",
+            f"总日志行数: {len(ws.log_entries)} | 异常数: {len(ws.anomaly_entries)}",
+            "",
+            "--- 词条监控汇总 ---",
+        ]
+        for w in ws.watch_rules:
+            avg_s = f"{w.avg_val:.2f}" if w.avg_val is not None else "-"
+            min_s = f"{w.min_val:g}" if w.min_val is not None else "-"
+            max_s = f"{w.max_val:g}" if w.max_val is not None else "-"
+            lines.append(
+                f"  [{w.name}] 最新={w.latest_raw} | 命中={w.hits} | 最小={min_s} 最大={max_s} 均值={avg_s} | 告警={w.alert_active}"
+            )
+        lines.extend(["", "--- 异常自动保留记录 ---"])
+        for a in ws.anomaly_entries:
+            lines.append(f"  [{a.timestamp}] #{a.line_no} [{a.anomaly_rule}] {a.text}")
+        lines.extend(["", "--- 完整终端日志 ---"])
+        for e in ws.log_entries:
+            lines.append(f"[{e.timestamp}] #{e.line_no} {e.text}")
+        return lines
+
+    def _auto_save_serial_log(self) -> Optional[str]:
+        if not self._serial_unsaved:
+            return None
+        self._serial_unsaved = False
+        if not self.auto_save_serial_log or not self.serial_log_dir:
+            return None
+        ws_serial = self._ws("serial")
+        has_content = (
+            self.serial_runner.rx_bytes > 0
+            or self.serial_runner.tx_bytes > 0
+            or any(e.stream != "system" for e in ws_serial.log_entries)
+        )
+        if not ws_serial.log_entries or not has_content:
+            return None
+
+        port_raw = self._serial_active_port or extract_port_device(self.serial_port_var.get()) or "serial"
+        safe_port = re.sub(r"[^A-Za-z0-9_.-]+", "_", port_raw).strip("_") or "serial"
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        try:
+            os.makedirs(self.serial_log_dir, exist_ok=True)
+            base_name = f"serial_{safe_port}_{stamp}"
+            path = os.path.join(self.serial_log_dir, f"{base_name}.log")
+            idx = 1
+            while os.path.exists(path):
+                path = os.path.join(self.serial_log_dir, f"{base_name}_{idx}.log")
+                idx += 1
+            lines = self._build_report_lines("serial")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            if self.root.winfo_exists():
+                self._append_system_line(f"串口日志已自动保存至: {path}", mode="serial")
+            return path
+        except Exception as exc:
+            if self.root.winfo_exists():
+                self._append_system_line(f"自动保存串口日志失败: {exc}", mode="serial")
+            return None
+
     def _export_report(self) -> None:
         path = filedialog.asksaveasfilename(
             title="导出压测报告",
@@ -3734,45 +3895,7 @@ class StressTerminalApp:
         )
         if not path:
             return
-        if self.active_mode == "serial":
-            elapsed = (
-                time.monotonic() - self.serial_connected_since
-                if self.serial_connected_since is not None
-                else self.serial_last_elapsed
-            )
-            mode_line = f"模式: 串口终端 ({self.serial_status_detail} | RX={self.serial_runner.rx_bytes}B TX={self.serial_runner.tx_bytes}B)"
-            detail_line = self.serial_status_detail
-        else:
-            elapsed = (
-                self.base_elapsed + (time.monotonic() - self.run_start_monotonic)
-                if self.run_start_monotonic is not None
-                else self.last_elapsed
-            )
-            mode_line = f"模式: 脚本压测 | 命令: {self.cmd_var.get()}"
-            detail_line = self.progress_detail
-        lines = [
-            f"================ StressTerm V{__version__} 压测报告 ================",
-            mode_line,
-            f"运行时间: {format_duration(elapsed)}",
-            f"执行进度: {self.overall_pct:.1f}% ({detail_line})",
-            f"总日志行数: {len(self.log_entries)} | 异常数: {len(self.anomaly_entries)}",
-            "",
-            "--- 词条监控汇总 ---",
-        ]
-        for w in self.watch_rules:
-            avg_s = f"{w.avg_val:.2f}" if w.avg_val is not None else "-"
-            min_s = f"{w.min_val:g}" if w.min_val is not None else "-"
-            max_s = f"{w.max_val:g}" if w.max_val is not None else "-"
-            lines.append(
-                f"  [{w.name}] 最新={w.latest_raw} | 命中={w.hits} | 最小={min_s} 最大={max_s} 均值={avg_s} | 告警={w.alert_active}"
-            )
-        lines.extend(["", "--- 异常自动保留记录 ---"])
-        for a in self.anomaly_entries:
-            lines.append(f"  [{a.timestamp}] #{a.line_no} [{a.anomaly_rule}] {a.text}")
-        lines.extend(["", "--- 完整终端日志 ---"])
-        for e in self.log_entries:
-            lines.append(f"[{e.timestamp}] #{e.line_no} {e.text}")
-
+        lines = self._build_report_lines(self.active_mode)
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         self._append_system_line(f"压测报告已导出至: {path}")
@@ -3904,7 +4027,7 @@ class StressTerminalApp:
         if self.command_scheduler.is_running:
             self.command_scheduler.stop()
         if self.serial_runner.is_connected:
-            self.serial_runner.close()
+            self.close_serial()
         if self.runner.is_running and self.auto_pause_on_exit:
             snap = self.runner.pause(detach=True)
             self._drain_pending_events_sync()
